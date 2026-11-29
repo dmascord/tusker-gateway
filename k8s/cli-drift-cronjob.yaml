@@ -52,10 +52,13 @@ data:
 
     REPO_ROOT = Path(__file__).resolve().parents[1]
 
-    # Dockerfile ARG name -> npm package.
+    # Dockerfile ARG name -> npm package. KILO_CLI_VERSION has no Dockerfile ARG:
+    # the kilo binary is dropped into /opt/provider-cli/ on the build host before
+    # the build, so its pin lives only in the CronJob env (k8s/cli-drift-cronjob.yaml).
     PACKAGES = {
         "CLAUDE_CODE_CLI_VERSION": "@anthropic-ai/claude-code",
         "OPENCODE_CLI_VERSION": "@opencode/cli",
+        "KILO_CLI_VERSION": "@kilocode/cli",
     }
 
 
