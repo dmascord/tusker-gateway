@@ -156,7 +156,12 @@ spec:
           annotations:
             description: No tusker-gateway-postgres pod is Ready for more than 2 minutes; config reload, OAuth rotation and audit writes will fail closed.
             summary: Gateway Postgres has no ready pod
-          expr: kube_pod_status_ready{namespace="hermes",pod=~"tusker-gateway-postgres-.*",condition="true"} == 0
+          # The regex must not match the `tusker-gateway-postgres-backup-<id>`
+          # CronJob pods: they are Completed one-shot dumps, so kube-state-metrics
+          # reports them not-ready forever and the alert fires on every finished
+          # backup pod. Match only the Deployment's ReplicaSet pod shape
+          # (tusker-gateway-postgres-<rs-hash>-<pod-hash>).
+          expr: kube_pod_status_ready{namespace="hermes",pod=~"tusker-gateway-postgres-[a-z0-9]+-[a-z0-9]{5}",condition="true"} == 0
           for: 2m
           labels:
             severity: critical

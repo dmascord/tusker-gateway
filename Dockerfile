@@ -3,8 +3,8 @@
 # Python-based gateway image.
 FROM node:22-bookworm-slim AS cli-tools
 
-ARG CLAUDE_CODE_CLI_VERSION=2.1.319
-ARG OPENCODE_CLI_VERSION=2.2.6
+ARG CLAUDE_CODE_CLI_VERSION=2.1.332
+ARG OPENCODE_CLI_VERSION=2.4.2
 
 RUN npm install --global --no-audit --no-fund \
       "@anthropic-ai/claude-code@${CLAUDE_CODE_CLI_VERSION}" \
@@ -13,9 +13,16 @@ RUN npm install --global --no-audit --no-fund \
  && mkdir -p /opt/provider-cli \
  && cp "/usr/local/lib/node_modules/@anthropic-ai/claude-code/node_modules/@anthropic-ai/claude-code-linux-${cli_arch}/claude" /opt/provider-cli/claude \
  && cp "/usr/local/lib/node_modules/@opencode/cli/node_modules/@opencode/cli-linux-${cli_arch}/bin/opencode" /opt/provider-cli/opencode \
+ # kilo is not an npm install: the operator drops the platform binary into
+ # build-cli/kilo in the build context (pin recorded in
+ # k8s/cli-drift-cronjob.yaml). Fail the build if it is missing so a silent
+ # skip cannot ship an image without the CLI.
+ && test -f build-cli/kilo \
+ && cp build-cli/kilo /opt/provider-cli/kilo \
  && chmod 0755 /opt/provider-cli/* \
  && /opt/provider-cli/claude --version \
- && /opt/provider-cli/opencode --version
+ && /opt/provider-cli/opencode --version \
+ && /opt/provider-cli/kilo --version
 
 FROM python:3.11-slim
 
