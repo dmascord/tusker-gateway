@@ -40,22 +40,36 @@ _HINDSIGHT_BANK_PREFIX = "/v1/default/banks/"
 # the rows are hard-deleted, there is no undo endpoint, and the recovery path
 # is a Longhorn backup restore of the whole Postgres volume.
 #
+# There is NO per-memory DELETE upstream (verified 2026-11-30 against the
+# running Hindsight: /memories/{memory_id} answers GET and PATCH only — PATCH
+# with {"state":"invalidated"} soft-retires one memory and is reversible with
+# {"state":"valid"}; DELETE answers 405). The supported way to remove one
+# memory is that reversible PATCH, so nothing needs an unguarded delete.
+#
 # The catch-all route below proxies every /v1/default/banks/{bank}/{tail}
 # shape straight through, so without a guard a single call with a plausible
 # query string wipes the bank. A bank-wide clear must therefore be asked for
 # explicitly:
 #   ?confirm=clear-bank   the caller intends to erase the bank
 #   ?dry_run=1            report what would be deleted, delete nothing
-# A per-id delete (DELETE .../memories/{memory_id}) needs neither: it names
-# exactly one memory.
 _CLEAR_BANK_CONFIRM = "clear-bank"
-_BANK_WIDE_DELETE_SUFFIXES = frozenset({"/memories", ""})
+# /memories clears every memory unit; /observations clears every derived
+# observation; "" is the bank itself. All three are bank-wide destructive
+# operations.
+_BANK_WIDE_DELETE_SUFFIXES = frozenset({"/memories", "/observations", ""})
 _DESTRUCTIVE_ERROR = "destructive_operation_requires_confirmation"
 
 
 def _is_bank_wide_delete(suffix: str) -> bool:
-    """Return whether a proxied DELETE would erase a whole bank."""
-    return suffix.rstrip("/") in {s.rstrip("/") for s in _BANK_WIDE_DELETE_SUFFIXES}
+    """Return whether a proxied DELETE would erase much of a bank.
+
+    Verified upstream (2026-11-30): DELETE .../memories clears every memory
+    unit in the bank, DELETE .../observations clears every derived observation
+    (the memories survive but lose their graph entries and a re-consolidation
+    is triggered), and DELETE .../{bank} removes the bank itself.
+    """
+    normalized = suffix.rstrip("/")
+    return normalized in {s.rstrip("/") for s in _BANK_WIDE_DELETE_SUFFIXES}
 
 
 def _base_url() -> str:

@@ -73,16 +73,23 @@ server connected (`external: true`) and the agent called
 
 ### Destructive deletes
 
-`DELETE /v1/default/banks/{bank}/memories` **clears every memory unit in the
-bank** upstream (its only filter is the optional fact type), and
-`DELETE /v1/default/banks/{bank}` deletes the bank. Both are hard deletes:
-no undo endpoint, no soft-delete flag, and recovery means restoring a
-Longhorn backup of the whole Postgres volume.
+Three upstream routes are bank-wide and irreversible:
 
-The gateway now refuses a bank-wide delete unless the caller sends
+- `DELETE /v1/default/banks/{bank}/memories` clears every memory unit in
+  the bank (its only filter is the optional fact type)
+- `DELETE /v1/default/banks/{bank}/observations` clears every derived
+  observation
+- `DELETE /v1/default/banks/{bank}` deletes the bank itself
+
+There is **no per-memory DELETE upstream** (verified 2026-11-30 against the
+running Hindsight and its source: `/memories/{memory_id}` answers `GET` and
+`PATCH` only; `DELETE` answers 405). A single memory is retired with the
+reversible `PATCH .../memories/{memory_id}` using `{"state":"invalidated"}`,
+restored with `{"state":"valid"}`.
+
+The gateway refuses every bank-wide delete unless the caller sends
 `?confirm=clear-bank`, and offers `?dry_run=1` to report the blast radius
-without deleting. A per-id delete (`DELETE .../memories/{memory_id}`) is not
-gated — it names exactly one memory. See
+without deleting. The reversible single-memory PATCH is not gated. See
 `tests/test_memory_destructive_guard.py`.
 
 This guard exists because the unguarded proxy did exactly what its name
