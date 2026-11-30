@@ -42,7 +42,9 @@ Read in order when picking up the repo:
 | `docs/context-efficiency.md` | Context-pressure advisory headers, Anthropic document-block rejection, RTK compression honesty and the evidence behind each decision. |
 | `docs/agent-workspaces.md` | Sillage web harness with OpenCode as the agent runtime, routed through the gateway's code pool; hostname, storage and gateway-identity constraints. |
 | `docs/provider-health.md` | `GET /v1/provider-health` — router-level pool health for clients, the OMP extension that renders it, and the usage-row contract notes. |
+| `docs/incidents/2026-11-30-shared-code-bank-wipe.md` | The unguarded memory DELETE route cleared the whole `shared-code` bank; recovery from a Longhorn backup and the confirmation guard added to the gateway. |
 | `docs/local-cli-context-notes.md` | What OMP and OpenCode already do for context/token efficiency, and the local config gaps the gateway cannot fill. |
+| `docs/incidents/2026-11-30-kilo-cli-retirement.md` | The kilo CLI worker retired: no adapter registration, zero traffic in 18h; kilo routes stay on the kilo HTTP provider. |
 | `docs/resilience-performance-assessment.md` | Measured resilience/performance gaps: Postgres backup and retention, unscheduled prunes, safe gateway HA, and what is already fixed. Includes the live verification of the resilience release. |
 | `docs/audit-database.md` | PostgreSQL-backed integrity-chained audit log: schema, locking, retention, migration and verification. |
 | `docs/nfs-retirement.md` | RWX/NFS volume retired: pod-local emptyDir, historical audit archive, verification. |

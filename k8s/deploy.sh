@@ -25,6 +25,9 @@ DEPLOY=tusker-gateway
 # One image is built here, and the gateway plus both CLI workers run that same
 # image with different entrypoints. All three must move together: a gateway-only
 # deploy leaves workers pinned to an old digest running stale code.
+# The kilo worker is NOT a target: the kilo CLI was retired (2026-11-30) and
+# kilo routes are served by the kilo HTTP provider. See
+# docs/incidents/2026-11-30-kilo-cli-retirement.md.
 TARGETS=(tusker-gateway tusker-opencode-worker tusker-claude-worker)
 REGISTRY=registry.tusker.net.au:5000
 
