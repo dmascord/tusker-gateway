@@ -3958,10 +3958,15 @@ async def test_pool_does_not_cool_breaker_on_upstream_413(tmp_path):
     )
     pool_manager.select.side_effect = lambda *_a, **_k: next(_selections, None)
 
-    from tusker_gateway.errors import ProviderError
+    from tusker_gateway.errors import ProviderRequestError
 
-    big_413 = ProviderError("upstream rejected")
-    big_413.upstream_status = 413
+    # In production this is what a 413 becomes: ``_check_response`` maps the
+    # upstream "payload too large" 4xx to the request-level error, so the
+    # breaker learns the ceiling instead of cooling the route.
+    big_413 = ProviderRequestError(
+        'Provider returned 413: {"error": "payload too large"}',
+        upstream_status=413,
+    )
     big_413.upstream_body = '{"error": "payload too large"}'
 
     upstream = MagicMock()

@@ -189,9 +189,10 @@ class ProviderRequestError(ProviderError):
         message: str,
         *,
         code: str = "provider_request_error",
+        upstream_status: int = 400,
     ):
         super().__init__(message, code=code)
-        self.upstream_status = 400
+        self.upstream_status = upstream_status
         self.upstream_body = message
 
 

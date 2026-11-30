@@ -6342,19 +6342,25 @@ async def _call_with_pool_fallback(
             )
             continue
         except Exception as exc:
-            _quarantine_tool_response_failure(config, provider, model, exc)
-            _quarantine_stream_loop(config, provider, model, exc)
+            # A request-level rejection (the gateway mapped the upstream 4xx
+            # to ProviderRequestError) says nothing about provider health, so
+            # it must not cool the route, quarantine it, or mark it
+            # permanently failed. A bare 404 is not request-level: it means
+            # the model is retired and the route must still be pruned.
+            request_level = isinstance(exc, ProviderRequestError)
+            if not request_level:
+                _quarantine_tool_response_failure(config, provider, model, exc)
+                _quarantine_stream_loop(config, provider, model, exc)
             if breaker is not None:
                 # Read the count *before* recording so the first repeats sit
                 # at the start of the escalation ladder, not already past it.
                 prior_failures = await asyncio.to_thread(
                     breaker.consecutive_failures, provider, model
                 )
-                if getattr(exc, "upstream_status", None) == 413:
-                    # 413 is request-level: the body was too big for this
-                    # route. Learn the ceiling and skip the cooldown so the
-                    # next request can try a route that fits.
-                    if payload_bytes > 0:
+                if request_level:
+                    # Request-level: learn the payload ceiling, skip the
+                    # cooldown so the next request can try a route that fits.
+                    if getattr(exc, "upstream_status", None) == 413 and payload_bytes > 0:
                         await asyncio.to_thread(
                             breaker.record_rejected_payload,
                             provider, model, payload_bytes,
@@ -6368,7 +6374,8 @@ async def _call_with_pool_fallback(
                             exc, consecutive_failures=prior_failures
                         ),
                     )
-            _mark_permanently_failed(exc, provider, model)
+            if not request_level:
+                _mark_permanently_failed(exc, provider, model)
             last_error = exc
             _record_failure(exc)
             excluded.add(selected)
