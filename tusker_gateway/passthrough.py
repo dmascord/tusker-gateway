@@ -30,6 +30,7 @@ from tusker_gateway.errors import (
     GatewayError,
     ProviderCapacityError,
     ProviderError,
+    ProviderRequestError,
     RateLimitError,
 )
 from tusker_gateway.provider_usage import (
@@ -3697,6 +3698,36 @@ class PassthroughClient:
             exc = ProviderError("Provider authentication failed", code="auth_error")
         elif resp.status == 403:
             exc = ProviderError("Provider access forbidden", code="forbidden")
+        elif resp.status == 400:
+            # 400 responses from the upstream are request-level failures,
+            # not provider health failures: the upstream rejected *this
+            # request*, not the provider itself. Report them to the client
+            # as client errors instead of quarantining the model pool.
+            #
+            # Quota-shaped bodies ("quota exceeded", "monthly limit", etc.)
+            # describe account-level limits, not bad requests. Keep those as
+            # provider errors so they keep the long provider cooldown.
+            body_text = body.lower() if isinstance(body, bytes) else (body or "").lower()
+            is_quota_body = any(hint in body_text for hint in _QUOTA_HINTS)
+            if is_quota_body:
+                exc = ProviderError(f"Provider returned {resp.status}: {body[:200]}")
+            else:
+                exc = ProviderRequestError(
+                    f"Provider returned {resp.status}: {body[:200]}"
+                )
+        elif resp.status in (402, 413, 414, 415, 422):
+            # These 4xx responses describe client-side request errors rather
+            # than provider unavailability. Quota-shaped bodies ("quota
+            # exceeded", "monthly limit", etc.) are excluded by
+            # is_request_level_error so they keep the long provider cooldown.
+            body_text = body.lower() if isinstance(body, bytes) else str(body or "").lower()
+            is_quota_body = any(hint in body_text for hint in _QUOTA_HINTS)
+            if is_quota_body:
+                exc = ProviderError(f"Provider returned {resp.status}: {body[:200]}")
+            else:
+                exc = ProviderRequestError(
+                    f"Provider returned {resp.status}: {body[:200]}"
+                )
         elif resp.status >= 500:
             exc = ProviderError(
                 f"Provider returned {resp.status}: {body[:200]}", code="provider_error"
