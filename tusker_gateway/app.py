@@ -525,6 +525,18 @@ def create_app() -> web.Application:
             name="retention-maintenance",
         )
         startup_log.info("retention maintenance task started")
+        # Re-hydrate persistent cooldowns so a replica that never saw a 429
+        # still honours the shared store's windows. With more than one
+        # replica, pod-local tracker state diverges the moment one pod
+        # records a long quota cooldown; startup hydration alone leaves that
+        # window unenforced on the other pod until a restart.
+        from tusker_gateway.maintenance import cooldown_rehydration_loop
+
+        app["cooldown_rehydration_task"] = asyncio.create_task(
+            cooldown_rehydration_loop(stop_event),
+            name="cooldown-rehydration",
+        )
+        startup_log.info("cooldown rehydration task started")
         media_qualification_enabled = os.environ.get(
             "TUSKER_MEDIA_QUALIFICATION_ENABLED", "0"
         ).strip().lower()
