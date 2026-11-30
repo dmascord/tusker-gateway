@@ -58,6 +58,29 @@ The bridge is required, not decoration:
   only `app=tusker-gateway` from `hermes`
   (NetworkPolicy `hindsight-api-from-gateway`).
 
+## Forgejo (git.tusker.net.au)
+
+Projects live in the `tusker` Forgejo org on `git.tusker.net.au`. The pod can
+reach it directly (same network path as the gateway).
+
+Authentication is a Forgejo access token named `sillage-agents` (scopes
+`write:repository`, `read:user` — nothing else), stored through Sillage's own
+git-credential store (`PUT /api/git-credentials`). Clones through the UI and
+agent fetches/pushes resolve it per-operation through
+`sillage-git-credential.mjs`, which decrypts the row at call time; the token
+is never in a clone URL, git config, or the environment.
+
+Verified 2026-11-30: `PUT /api/git-credentials` → 204; clone of
+`tusker/fakeams` through `/api/projects/clone` → project created at
+`/home/node/workspace/fakeams` with the credential helper injected into
+`.git/config`; authenticated `git fetch` → exit 0; helper returns the
+`sillage-agents` token; agent turn against the cloned repo works.
+
+Rotating: generate a new token in Forgejo with the same two scopes and
+`PUT /api/git-credentials` again — Sillage replaces the row idempotently and
+the next git call uses it. The old token can then be deleted in Forgejo.
+
+
 So the bridge speaks MCP on stdio (what OpenCode expects) and REST on the
 gateway (what is actually authenticated). The gateway URL is the in-cluster
 service, so memory traffic never leaves the cluster.
