@@ -1078,6 +1078,11 @@ ADMIN_CONSOLE_HTML = """<!DOCTYPE html>
 _OPEN_SESSION_PATHS = frozenset({"/admin/login", "/admin/logout"})
 
 
+# GET routes a ``diagnostics:read``-only key may reach: the audit chain
+# surface, and nothing that exposes credentials or configuration.
+_DIAGNOSTICS_ONLY_PATHS = frozenset({"/admin/audit/events"})
+
+
 def attach_admin_access_middleware(app: web.Application) -> None:
     """Guard every /admin route with session-cookie or Bearer auth.
 
@@ -1147,6 +1152,18 @@ def attach_admin_access_middleware(app: web.Application) -> None:
                 status=exc.status,
             )
         identity = request.get("identity")
+        # Read-only diagnostics surface: a key holding only ``diagnostics:read``
+        # may query the audit chain but nothing else on /admin.  This is what an
+        # unattended diagnostic agent gets, so it never needs ``admin:read``
+        # (which would also expose /admin/keys and the config snapshot).
+        if (
+            request.method == "GET"
+            and request.path in _DIAGNOSTICS_ONLY_PATHS
+            and identity is not None
+            and identity.managed
+            and identity.allows_scope("diagnostics:read")
+        ):
+            return await handler(request)
         if not _admin_identity_has_access(identity):
             return web.json_response(
                 openai_error_shape(
@@ -1723,6 +1740,77 @@ async def admin_capture_detail(request: web.Request) -> web.Response:
         raise NotFoundError(f"capture {capture_id} not found", code="capture_not_found")
     return web.json_response(json_safe_capture(record))
 
+@_admin_error_guard
+async def admin_audit_events(request: web.Request) -> web.Response:
+    """GET /admin/audit/events — recent audit events, newest first.
+
+    Read-only view of the integrity-chained audit log.  This is the surface an
+    unattended diagnostic agent uses: it exposes what the gateway already
+    recorded (model, pool, provider, status, duration, outcome, candidate
+    attempts) without granting pod-log access or any write capability.
+
+    Query parameters: ``event_type`` (default ``gateway.request``),
+    ``since_seconds`` (default 86400), ``status_min`` (e.g. 400 for failures),
+    and ``limit`` (default 200, max 1000).
+    """
+    from tusker_gateway.audit import AuditLogger, load_audit_config_from_env
+
+    config = load_audit_config_from_env()
+    if not config.database_enabled:
+        return web.json_response({
+            "events": [],
+            "count": 0,
+            "note": "audit backend is not the database; no queryable events",
+        })
+
+    event_type = (request.query.get("event_type") or "gateway.request").strip()
+    since = _capture_since_seconds(request, default=86_400.0)
+    status_min = _int_query(request, "status_min", default=0)
+    limit = _capture_limit(request)
+
+    events = AuditLogger.query_db(
+        config,
+        event_type=event_type,
+        since_seconds=since,
+        limit=limit,
+        status_min=status_min,
+    )
+    return web.json_response({
+        "events": events,
+        "count": len(events),
+        "window": {
+            "event_type": event_type,
+            "since_seconds": since,
+            "status_min": status_min,
+            "limit": limit,
+        },
+    })
+
+
+def _int_query(request: web.Request, name: str, *, default: int) -> int:
+    """Parse an integer query param, defaulting when absent or empty."""
+    raw = request.query.get(name)
+    if raw is None or raw == "":
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError) as exc:
+        raise BadRequestError(f"{name} must be an integer", code=f"invalid_{name}") from exc
+
+
+def _capture_since_seconds(request: web.Request, *, default: float) -> float:
+    """Parse ``since_seconds`` as a positive window length."""
+    raw = request.query.get("since_seconds")
+    if raw is None or raw == "":
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise BadRequestError(
+            "since_seconds must be a number", code="invalid_since_seconds"
+        ) from exc
+    return max(1.0, value)
+
 
 def register_admin_config_routes(app: web.Application) -> None:
     """Register the read/write admin config endpoints on ``app``.
@@ -1739,6 +1827,7 @@ def register_admin_config_routes(app: web.Application) -> None:
     app.router.add_get("/admin/config", admin_config)
     app.router.add_get("/admin/captures", admin_captures)
     app.router.add_get("/admin/captures/{capture_id}", admin_capture_detail)
+    app.router.add_get("/admin/audit/events", admin_audit_events)
     app.router.add_post("/admin/keys", admin_keys_create)
     app.router.add_put("/admin/keys/{fingerprint}", admin_keys_update)
     app.router.add_delete("/admin/keys/{fingerprint}", admin_keys_delete)

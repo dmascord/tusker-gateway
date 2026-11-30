@@ -8,6 +8,7 @@ from aiohttp import web
 from aiohttp.test_utils import TestClient, TestServer
 
 from tusker_gateway.admin import (
+    admin_audit_events,
     admin_breakers,
     admin_catalog,
     admin_claude_auth_status,
@@ -127,6 +128,7 @@ def _admin_app(api_key: str, identities=None):
     app.router.add_get("/admin/breakers", admin_breakers)
     app.router.add_get("/admin/keys", admin_keys)
     app.router.add_get("/admin/usage", admin_usage)
+    app.router.add_get("/admin/audit/events", admin_audit_events)
     register_admin_config_routes(app)
     return app
 
@@ -754,5 +756,82 @@ async def test_put_pool_uses_url_name_when_body_omits_it(tmp_path):
         )
         assert resp.status == 200
         assert store.get_pool("privacy")["auto_catalog"] is True
+    finally:
+        await client.close()
+
+
+# ─── diagnostics:read scope gate ─────────────────────────────────────────────
+
+
+def _diagnostics_identities(key: str):
+    fingerprint = fingerprint_api_key(key)
+    return load_identity_config_from_env(
+        {
+            "TUSKER_IDENTITIES_JSON": json.dumps(
+                {
+                    fingerprint: {
+                        "principal": "sillage-agent",
+                        "tenant": "operations",
+                        "scopes": ["diagnostics:read"],
+                    }
+                }
+            )
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_diagnostics_scope_reaches_audit_route_but_not_admin_routes():
+    """A diagnostics-only key reads the audit chain and is refused elsewhere."""
+    from tusker_gateway.admin import admin_audit_events
+
+    key = "sk-diagnostics-only"
+    app = _admin_app(key, identities=_diagnostics_identities(key))
+    app.router.add_get("/admin/audit/events", admin_audit_events)
+    client = await _client(app)
+    try:
+        # The audit surface is reachable (the handler may report an empty
+        # window in the test environment, but it must not be refused).
+        allowed = await client.get(
+            "/admin/audit/events", headers={"Authorization": f"Bearer {key}"}
+        )
+        assert allowed.status == 200, await allowed.text()
+
+        # Every other admin read route stays closed to this key.
+        for path in ADMIN_PATHS:
+            refused = await client.get(path, headers={"Authorization": f"Bearer {key}"})
+            assert refused.status == 403, (path, refused.status)
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_admin_scope_still_reaches_audit_route():
+    """The existing admin:read grant keeps working on the new route."""
+    from tusker_gateway.admin import admin_audit_events
+
+    key = "sk-admin-scope-audit"
+    fingerprint = fingerprint_api_key(key)
+    identities = load_identity_config_from_env(
+        {
+            "TUSKER_IDENTITIES_JSON": json.dumps(
+                {
+                    fingerprint: {
+                        "principal": "tusker-gateway-admin",
+                        "tenant": "operations",
+                        "scopes": ["admin:read", "admin:write"],
+                    }
+                }
+            )
+        }
+    )
+    app = _admin_app(key, identities=identities)
+    app.router.add_get("/admin/audit/events", admin_audit_events)
+    client = await _client(app)
+    try:
+        resp = await client.get(
+            "/admin/audit/events", headers={"Authorization": f"Bearer {key}"}
+        )
+        assert resp.status == 200, await resp.text()
     finally:
         await client.close()

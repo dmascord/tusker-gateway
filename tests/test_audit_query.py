@@ -1,0 +1,160 @@
+"""Read-only audit query surface used by the unattended diagnostic agent.
+
+The surface exists so an agent can see what the gateway recorded without
+pod-log RBAC and without any write capability.  These tests pin the two
+properties that matter: the query is read-only and window/filter bounded,
+and a key holding only ``diagnostics:read`` cannot reach any other admin
+route.
+"""
+
+from __future__ import annotations
+
+import time
+
+import pytest
+
+from tusker_gateway.audit import AuditConfig, AuditLogger
+from tusker_gateway.identity import _ROUTE_SCOPES, CallerIdentity
+
+
+@pytest.fixture()
+def audited_db(tmp_path):
+    """An AuditLogger writing to a temp SQLite database."""
+    db_path = str(tmp_path / "audit.db")
+    config = AuditConfig(
+        backend="database",
+        database_path=db_path,
+        retention_days=90,
+        fail_closed=False,
+        fsync=False,
+    )
+    logger = AuditLogger(config)
+    assert config.database_enabled
+    now = time.time()
+    events = [
+        {"event_type": "gateway.request", "status": 200, "model": "glm-5.3-flash",
+         "pool": "code", "provider": "zai", "request_id": "req_ok"},
+        {"event_type": "gateway.request", "status": 502, "model": "gpt-5.6-luna",
+         "pool": "privacy", "provider": "apim", "request_id": "req_bad"},
+        {"event_type": "tool.policy.evaluation", "status": 403,
+         "request_id": "req_policy"},
+    ]
+    for event in events:
+        # Space the writes out so created_at ordering is deterministic.
+        logger.write_sync({**event, "timestamp": "2026-11-30T00:00:00Z"})
+        time.sleep(0.01)
+    return config, db_path, now
+
+
+def test_query_returns_newest_first(audited_db):
+    config, _db_path, _now = audited_db
+    rows = AuditLogger.query_db(config, since_seconds=3600, limit=10)
+    assert [r["payload"]["request_id"] for r in rows] == [
+        "req_policy", "req_bad", "req_ok",
+    ]
+    assert rows[0]["sequence"] > rows[-1]["sequence"]
+
+
+def test_query_filters_by_event_type(audited_db):
+    config, _db_path, _now = audited_db
+    rows = AuditLogger.query_db(
+        config, event_type="gateway.request", since_seconds=3600, limit=10
+    )
+    assert {r["event_type"] for r in rows} == {"gateway.request"}
+    assert len(rows) == 2
+
+
+def test_query_filters_by_status_min(audited_db):
+    config, _db_path, _now = audited_db
+    rows = AuditLogger.query_db(
+        config, event_type="gateway.request", since_seconds=3600,
+        status_min=400, limit=10,
+    )
+    assert [r["payload"]["request_id"] for r in rows] == ["req_bad"]
+
+
+def test_query_honours_limit(audited_db):
+    config, _db_path, _now = audited_db
+    rows = AuditLogger.query_db(config, since_seconds=3600, limit=2)
+    assert len(rows) == 2
+    # The limit keeps the newest rows, not the oldest.
+    assert rows[0]["payload"]["request_id"] == "req_policy"
+
+
+def test_query_excludes_events_outside_the_window(audited_db):
+    config, _db_path, _now = audited_db
+    rows = AuditLogger.query_db(config, since_seconds=0.001, limit=10)
+    assert rows == []
+
+
+def test_query_does_not_append_to_the_chain(audited_db):
+    """A read must not extend or rewrite the integrity chain."""
+    config, _db_path, _now = audited_db
+    before = AuditLogger.verify_db(config)
+    AuditLogger.query_db(config, since_seconds=3600, limit=50)
+    after = AuditLogger.verify_db(config)
+    assert before == after == (True, 3)
+
+
+def test_audit_route_requires_the_diagnostics_scope():
+    """The audit route is gated on ``diagnostics:read``, not ``admin:read``."""
+    required = _ROUTE_SCOPES.get(("GET", "/admin/audit/events"))
+    assert required == "diagnostics:read"
+
+    diagnostics_only = CallerIdentity.from_raw(
+        "a" * 64,
+        {
+            "principal": "sillage-agent",
+            "tenant": "operations",
+            "scopes": ["diagnostics:read"],
+        },
+    )
+    assert diagnostics_only.allows_scope("diagnostics:read")
+    assert not diagnostics_only.allows_scope("admin:read")
+    assert not diagnostics_only.allows_scope("admin:write")
+
+
+def test_diagnostics_scope_does_not_unlock_other_admin_routes():
+    """A diagnostics-only key must not satisfy any other admin route scope."""
+    required_scopes = {
+        path: scope for (method, path), scope in _ROUTE_SCOPES.items()
+        if path.startswith("/admin/") and method == "GET"
+    }
+    assert required_scopes["/admin/keys"] == "admin:read"
+    assert required_scopes["/admin/providers"] == "admin:read"
+
+    diagnostics_only = CallerIdentity.from_raw(
+        "b" * 64,
+        {
+            "principal": "sillage-agent",
+            "tenant": "operations",
+            "scopes": ["diagnostics:read"],
+        },
+    )
+    for path, scope in required_scopes.items():
+        if path == "/admin/audit/events":
+            continue
+        assert not diagnostics_only.allows_scope(scope), path
+
+
+def test_status_filter_is_not_hidden_by_newer_successes(audited_db):
+    """A failure older than the limit window must still be found.
+
+    Filtering by status happens after JSON decoding, so the query has to look
+    back further than the caller's limit before it starts dropping rows.
+    """
+    config, _db_path, _now = audited_db
+    logger = AuditLogger(config)
+    # 40 successes newer than one failure.
+    for index in range(40):
+        logger.write_sync({
+            "event_type": "gateway.request",
+            "status": 200,
+            "request_id": f"req_ok_{index}",
+        })
+        time.sleep(0.001)
+    rows = AuditLogger.query_db(
+        config, event_type="gateway.request", since_seconds=3600,
+        limit=5, status_min=400,
+    )
+    assert [r["payload"]["request_id"] for r in rows] == ["req_bad"]

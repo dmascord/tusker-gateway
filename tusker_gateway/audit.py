@@ -584,6 +584,69 @@ class AuditLogger:
         except (OSError, ValueError, KeyError, TypeError):
             return False, count
         return True, count
+    @classmethod
+    def query_db(
+        cls,
+        config: AuditConfig,
+        *,
+        event_type: str = "",
+        since_seconds: float = 86_400.0,
+        limit: int = 200,
+        status_min: int = 0,
+        database_path: str = "",
+    ) -> list[dict[str, Any]]:
+        """Return recent audit events, newest first.
+
+        This is the read-only counterpart to ``verify_db``: it never writes,
+        never mutates the chain, and returns only the bounded event payloads
+        the logger already stored.  ``created_at`` is the epoch float the
+        append path writes, so the window is applied numerically rather than
+        casting the column (``created_at`` is ``real``, not ``timestamptz``).
+        """
+        limit = max(1, min(int(limit), 1_000))
+        cutoff = time.time() - max(0.0, float(since_seconds))
+        clauses = ["created_at >= ?"]
+        parameters: list[Any] = [cutoff]
+        if event_type:
+            clauses.append("event_type = ?")
+            parameters.append(event_type)
+        db = shared_database(
+            database_path or config.database_path or _default_database_path(),
+            timeout=10.0,
+            fallback_policy="advisory",
+        )
+        rows: list[dict[str, Any]] = []
+        with db.connection() as conn:
+            if conn.degraded:
+                return []
+            # Apply status filtering after JSON decoding because payload is
+            # stored as text on both SQLite and PostgreSQL. Fetch the bounded
+            # maximum before filtering so recent successes cannot hide older
+            # failures when the caller asks for a small result limit.
+            query_limit = 1_000 if status_min else limit
+            cursor = conn.execute(
+                f"SELECT sequence, event_type, request_id, payload, created_at "
+                f"FROM {_AUDIT_TABLE} WHERE {' AND '.join(clauses)} "
+                f"ORDER BY sequence DESC LIMIT ?",
+                (*parameters, query_limit),
+            )
+            for sequence, kind, request_id, payload_text, created_at in cursor:
+                try:
+                    payload = json.loads(str(payload_text))
+                except (TypeError, ValueError):
+                    continue
+                if status_min and int(payload.get("status") or 0) < int(status_min):
+                    continue
+                rows.append({
+                    "sequence": int(sequence),
+                    "event_type": str(kind),
+                    "request_id": str(request_id),
+                    "created_at": float(created_at),
+                    "payload": payload,
+                })
+                if len(rows) >= limit:
+                    break
+        return rows
 
 
 def _base_event(request: web.Request, status: int, started: float) -> dict[str, Any]:

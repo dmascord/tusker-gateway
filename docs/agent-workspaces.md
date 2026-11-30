@@ -112,6 +112,33 @@ destructive-delete guard against dot-segment and percent-encoded bypasses
 (all refused: 409 for the normalised path, 403 for a different bank) and
 re-checked the open `TODO.md` items.
 
+### Diagnosing the live gateway from the agent
+
+The agent can see what the gateway recorded without any Kubernetes RBAC.
+`GET /admin/audit/events` reads the integrity-chained audit log
+(`audit_events` in the shared state database) and returns the newest events
+first, filtered by `event_type`, `since_seconds`, `status_min` and `limit`.
+
+Each `gateway.request` event carries the fields an operator needs to triage:
+`status`, `pool`, `provider`, `model`, `duration_ms`, `outcome`,
+`candidate_attempts`, `request_id` and `protocol_family`. In production the
+chain records roughly 7,400 request events per day.
+
+The endpoint is gated on a dedicated `diagnostics:read` scope, **not**
+`admin:read`. A key holding only `diagnostics:read` reaches
+`/admin/audit/events` and is refused on every other admin route — including
+`/admin/keys` and the config snapshot — so an unattended agent cannot read
+credentials or change configuration. `admin:read` still works on the route.
+
+Requesting the endpoint with `status_min=400` filters to failures. The filter
+is applied after JSON decoding (the payload is stored as text on both SQLite
+and PostgreSQL), so the query looks back further than the caller's `limit`
+before dropping non-matching rows — otherwise newer successes would hide
+older failures behind a small result limit.
+
+The Sillage pod has no `curl`, `jq` or `psql`, so the schedule prompt uses
+`node -e` with `fetch` instead of a shell client.
+
 Two findings from that run worth acting on:
 
 - The pod image has **no Python** (it is a Node base), so the agent

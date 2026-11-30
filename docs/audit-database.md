@@ -97,6 +97,35 @@ control's intent is unchanged — but the failure mode is now a transactional DB
 error, not an NFS lock error, and the misleading "Upstream provider error"
 wording was removed in the same release (see the 2026-11-24 incident doc).
 
+## Reading the chain: `GET /admin/audit/events`
+
+A read-only query surface over the same table, added so an unattended
+diagnostic agent can see what the gateway recorded without Kubernetes pod-log
+RBAC and without any write capability.
+
+```bash
+curl -s -H "Authorization: Bearer $TUSKER_GATEWAY_API_KEY" \
+  "http://tusker-gateway.hermes.svc.cluster.local:8642/admin/audit/events?event_type=gateway.request&since_seconds=86400&status_min=400&limit=200"
+```
+
+Query parameters: `event_type` (default `gateway.request`), `since_seconds`
+(default 86400), `status_min` (e.g. 400 for failures) and `limit` (default
+200, max 1000). The response is `{"events": [...], "count": n, "window": {...}}`
+and each event carries its `sequence`, `request_id`, `created_at` and the
+bounded payload the logger stored.
+
+The route is gated on a dedicated **`diagnostics:read`** scope rather than
+`admin:read`. A key holding only `diagnostics:read` reaches this route and is
+refused on every other admin route — including `/admin/keys` and the config
+snapshot — so an agent granted it cannot read credentials or change
+configuration. `admin:read` continues to work on the route.
+
+`status_min` is applied after JSON decoding, because `payload` is stored as
+text on both SQLite and PostgreSQL. The query therefore looks back further
+than the caller's `limit` before dropping non-matching rows; filtering after
+the `LIMIT` would let newer successes hide older failures behind a small
+result limit.
+
 ## Rationale and trade-offs
 
 - **Removes the shared-file lock:** no `flock` over NFS, so stale share-manager
