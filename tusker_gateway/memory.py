@@ -46,6 +46,15 @@ _HINDSIGHT_BANK_PREFIX = "/v1/default/banks/"
 # {"state":"valid"}; DELETE answers 405). The supported way to remove one
 # memory is that reversible PATCH, so nothing needs an unguarded delete.
 #
+# The suffix match below assumes the request path is already normalised: a
+# dot-segment variant such as `memories/../memories` must arrive as
+# `memories`. aiohttp's server-side parser resolves `..` before routing, so
+# the handler sees the normalised path (verified 2026-11-30 against the
+# running handler: every variant returns 409 and forwards nothing; a
+# percent-encoded `..` collapses to a different bank and is refused by the
+# allowlist with 403). If that normalisation ever changes, the suffix match
+# must normalise the path itself.
+#
 # The catch-all route below proxies every /v1/default/banks/{bank}/{tail}
 # shape straight through, so without a guard a single call with a plausible
 # query string wipes the bank. A bank-wide clear must therefore be asked for

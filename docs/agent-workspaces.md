@@ -58,6 +58,10 @@ The bridge is required, not decoration:
   only `app=tusker-gateway` from `hermes`
   (NetworkPolicy `hindsight-api-from-gateway`).
 
+So the bridge speaks MCP on stdio (what OpenCode expects) and REST on the
+gateway (what is actually authenticated). The gateway URL is the in-cluster
+service, so memory traffic never leaves the cluster.
+
 ## Forgejo (git.tusker.net.au)
 
 Projects live in the `tusker` Forgejo org on `git.tusker.net.au`. The pod can
@@ -80,10 +84,42 @@ Rotating: generate a new token in Forgejo with the same two scopes and
 `PUT /api/git-credentials` again — Sillage replaces the row idempotently and
 the next git call uses it. The old token can then be deleted in Forgejo.
 
+## Autonomous review of the gateway repo
 
-So the bridge speaks MCP on stdio (what OpenCode expects) and REST on the
-gateway (what is actually authenticated). The gateway URL is the in-cluster
-service, so memory traffic never leaves the cluster.
+The `tusker/tusker-ai-gateway` Forgejo repo is a mirror of
+`dmascord/tusker-gateway` (GitHub), created so the agent has a clone it can
+read and push through the same `sillage-agents` credential as every other
+project. It is a Sillage project at `/home/node/workspace/tusker-ai-gateway`.
+
+`daily gateway review` is a scheduled task (cron `17 3 * * *`, 30-minute cap,
+overlap `skip`) that runs a read-only review of that project with OpenCode:
+
+| Setting | Value | Why |
+|---|---|---|
+| `permissions.edit` | `deny` | the agent cannot modify the repository |
+| `permissions.bash` | `allow` | it needs `git log`, `pytest`, `ruff` to analyse |
+| `permissions.webfetch` | `""` (off) | no outbound browsing |
+| `primaryAgent` | `plan` | the OpenCode read-only agent |
+| `decisionsEnabled` | `false` | no human-in-the-loop prompts |
+
+Every run posts its findings as a Sillage conversation, so the output is
+readable from the web UI or your phone.
+
+Verified 2026-11-30 with a manual run: 87 tool calls over ~10 minutes, and
+the repository was untouched afterwards — `git status` clean, `HEAD` unchanged
+at `c143566`, nothing committed, nothing pushed. The run audited the
+destructive-delete guard against dot-segment and percent-encoded bypasses
+(all refused: 409 for the normalised path, 403 for a different bank) and
+re-checked the open `TODO.md` items.
+
+Two findings from that run worth acting on:
+
+- The pod image has **no Python** (it is a Node base), so the agent
+  bootstrapped a static `uv` toolchain into `/tmp/opencode` to run pytest.
+  That work is ephemeral; a durable toolchain would need a base image change.
+- The guard's correctness partly rests on aiohttp normalising `..` in the
+  request path before routing. That is a dependency worth stating in the
+  guard's comment.
 
 Tools exposed: `hindsight_recall`, `hindsight_reflect`, `hindsight_retain`,
 `hindsight_list`.
