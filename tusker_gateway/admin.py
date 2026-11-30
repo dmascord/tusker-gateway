@@ -1768,7 +1768,7 @@ async def admin_audit_events(request: web.Request) -> web.Response:
     status_min = _int_query(request, "status_min", default=0)
     limit = _capture_limit(request)
 
-    events = AuditLogger.query_db(
+    events, scan = AuditLogger.query_db(
         config,
         event_type=event_type,
         since_seconds=since,
@@ -1784,6 +1784,12 @@ async def admin_audit_events(request: web.Request) -> web.Response:
             "status_min": status_min,
             "limit": limit,
         },
+        # The status filter runs in Python, so the scan pages backwards
+        # through the window rather than stopping at the newest rows.  These
+        # fields say how far back the scan actually reached and whether it
+        # stopped early, so a caller never reads a partial window as a
+        # complete one.
+        "scan": scan,
     })
 
 

@@ -594,14 +594,24 @@ class AuditLogger:
         limit: int = 200,
         status_min: int = 0,
         database_path: str = "",
-    ) -> list[dict[str, Any]]:
-        """Return recent audit events, newest first.
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Return recent audit events, newest first, plus a scan report.
 
         This is the read-only counterpart to ``verify_db``: it never writes,
         never mutates the chain, and returns only the bounded event payloads
         the logger already stored.  ``created_at`` is the epoch float the
         append path writes, so the window is applied numerically rather than
         casting the column (``created_at`` is ``real``, not ``timestamptz``).
+
+        The status filter is applied in Python because ``payload`` is stored
+        as text on both SQLite and PostgreSQL.  That means the scan must be
+        able to reach past newer successes to find older failures: a single
+        ``LIMIT`` over the newest rows silently hid every failure older than
+        the most recent N rows, which on a busy gateway was under an hour of
+        history for a query that claimed a 24-hour window.  The scan is
+        therefore paged by primary key until the caller's ``limit`` matching
+        rows are found or the window is exhausted, and the report says how
+        far back it actually got and whether it stopped early.
         """
         limit = max(1, min(int(limit), 1_000))
         cutoff = time.time() - max(0.0, float(since_seconds))
@@ -616,37 +626,67 @@ class AuditLogger:
             fallback_policy="advisory",
         )
         rows: list[dict[str, Any]] = []
+        report: dict[str, Any] = {
+            "scanned": 0,
+            "matched": 0,
+            "truncated": False,
+            "oldest_scanned_at": None,
+            "window_exhausted": False,
+        }
         with db.connection() as conn:
             if conn.degraded:
-                return []
-            # Apply status filtering after JSON decoding because payload is
-            # stored as text on both SQLite and PostgreSQL. Fetch the bounded
-            # maximum before filtering so recent successes cannot hide older
-            # failures when the caller asks for a small result limit.
-            query_limit = 1_000 if status_min else limit
-            cursor = conn.execute(
-                f"SELECT sequence, event_type, request_id, payload, created_at "
-                f"FROM {_AUDIT_TABLE} WHERE {' AND '.join(clauses)} "
-                f"ORDER BY sequence DESC LIMIT ?",
-                (*parameters, query_limit),
-            )
-            for sequence, kind, request_id, payload_text, created_at in cursor:
-                try:
-                    payload = json.loads(str(payload_text))
-                except (TypeError, ValueError):
-                    continue
-                if status_min and int(payload.get("status") or 0) < int(status_min):
-                    continue
-                rows.append({
-                    "sequence": int(sequence),
-                    "event_type": str(kind),
-                    "request_id": str(request_id),
-                    "created_at": float(created_at),
-                    "payload": payload,
-                })
+                report["degraded"] = True
+                return [], report
+            # Page by primary key so the scan can walk backwards through the
+            # whole window instead of stopping at the newest N rows.
+            last_sequence: int | None = None
+            page_size = 1_000
+            while len(rows) < limit:
+                page_clauses = list(clauses)
+                page_parameters = list(parameters)
+                if last_sequence is not None:
+                    page_clauses.append("sequence < ?")
+                    page_parameters.append(last_sequence)
+                cursor = conn.execute(
+                    f"SELECT sequence, event_type, request_id, payload, created_at "
+                    f"FROM {_AUDIT_TABLE} WHERE {' AND '.join(page_clauses)} "
+                    f"ORDER BY sequence DESC LIMIT ?",
+                    (*page_parameters, page_size),
+                )
+                page = list(cursor)
+                if not page:
+                    report["window_exhausted"] = True
+                    break
+                for sequence, kind, request_id, payload_text, created_at in page:
+                    last_sequence = int(sequence)
+                    report["scanned"] += 1
+                    report["oldest_scanned_at"] = float(created_at)
+                    try:
+                        payload = json.loads(str(payload_text))
+                    except (TypeError, ValueError):
+                        continue
+                    if status_min and int(payload.get("status") or 0) < int(status_min):
+                        continue
+                    rows.append({
+                        "sequence": int(sequence),
+                        "event_type": str(kind),
+                        "request_id": str(request_id),
+                        "created_at": float(created_at),
+                        "payload": payload,
+                    })
+                    if len(rows) >= limit:
+                        break
                 if len(rows) >= limit:
                     break
-        return rows
+                if len(page) < page_size:
+                    report["window_exhausted"] = True
+                    break
+            report["matched"] = len(rows)
+            # The scan stopped with rows still inside the window, so the
+            # window was not fully covered: say so rather than let the
+            # caller assume the whole period was searched.
+            report["truncated"] = not report["window_exhausted"]
+        return rows, report
 
 
 def _base_event(request: web.Request, status: int, started: float) -> dict[str, Any]:

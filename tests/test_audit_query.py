@@ -48,7 +48,7 @@ def audited_db(tmp_path):
 
 def test_query_returns_newest_first(audited_db):
     config, _db_path, _now = audited_db
-    rows = AuditLogger.query_db(config, since_seconds=3600, limit=10)
+    rows, _scan = AuditLogger.query_db(config, since_seconds=3600, limit=10)
     assert [r["payload"]["request_id"] for r in rows] == [
         "req_policy", "req_bad", "req_ok",
     ]
@@ -57,7 +57,7 @@ def test_query_returns_newest_first(audited_db):
 
 def test_query_filters_by_event_type(audited_db):
     config, _db_path, _now = audited_db
-    rows = AuditLogger.query_db(
+    rows, _scan = AuditLogger.query_db(
         config, event_type="gateway.request", since_seconds=3600, limit=10
     )
     assert {r["event_type"] for r in rows} == {"gateway.request"}
@@ -66,7 +66,7 @@ def test_query_filters_by_event_type(audited_db):
 
 def test_query_filters_by_status_min(audited_db):
     config, _db_path, _now = audited_db
-    rows = AuditLogger.query_db(
+    rows, _scan = AuditLogger.query_db(
         config, event_type="gateway.request", since_seconds=3600,
         status_min=400, limit=10,
     )
@@ -75,7 +75,7 @@ def test_query_filters_by_status_min(audited_db):
 
 def test_query_honours_limit(audited_db):
     config, _db_path, _now = audited_db
-    rows = AuditLogger.query_db(config, since_seconds=3600, limit=2)
+    rows, _scan = AuditLogger.query_db(config, since_seconds=3600, limit=2)
     assert len(rows) == 2
     # The limit keeps the newest rows, not the oldest.
     assert rows[0]["payload"]["request_id"] == "req_policy"
@@ -83,7 +83,7 @@ def test_query_honours_limit(audited_db):
 
 def test_query_excludes_events_outside_the_window(audited_db):
     config, _db_path, _now = audited_db
-    rows = AuditLogger.query_db(config, since_seconds=0.001, limit=10)
+    rows, _scan = AuditLogger.query_db(config, since_seconds=0.001, limit=10)
     assert rows == []
 
 
@@ -153,11 +153,68 @@ def test_status_filter_is_not_hidden_by_newer_successes(audited_db):
             "request_id": f"req_ok_{index}",
         })
         time.sleep(0.001)
-    rows = AuditLogger.query_db(
+    rows, _scan = AuditLogger.query_db(
         config, event_type="gateway.request", since_seconds=3600,
         limit=5, status_min=400,
     )
     assert [r["payload"]["request_id"] for r in rows] == ["req_bad"]
+
+
+def test_scan_reaches_past_more_than_one_page_of_newer_successes(audited_db):
+    """An older failure must be found even behind thousands of successes.
+
+    The status filter runs in Python over decoded payloads, so the scan has
+    to page backwards through the window.  A single ``LIMIT`` over the
+    newest rows hid every failure older than the most recent batch: on the
+    live gateway the newest 1,000 request rows covered only about an hour,
+    so a query claiming a 24-hour window silently returned only recent
+    failures -- and a burst that had definitely happened vanished from the
+    result as traffic moved on.
+    """
+    config, _db_path, _now = audited_db
+    logger = AuditLogger(config)
+    # More successes than one internal page (1_000), all newer than the
+    # failure the fixture already wrote.
+    for index in range(1_050):
+        logger.write_sync({
+            "event_type": "gateway.request",
+            "status": 200,
+            "request_id": f"req_bulk_{index}",
+            "pool": "code",
+        })
+
+    rows, scan = AuditLogger.query_db(
+        config, event_type="gateway.request", since_seconds=3600,
+        limit=10, status_min=400,
+    )
+    assert [r["payload"]["request_id"] for r in rows] == ["req_bad"]
+    # The scan had to walk past the whole success burst to find it.
+    assert scan["scanned"] > 1_000
+
+
+def test_scan_reports_truncation_when_it_stops_early(audited_db):
+    """A caller must be able to tell a partial scan from a complete one."""
+    config, _db_path, _now = audited_db
+    rows, scan = AuditLogger.query_db(
+        config, event_type="gateway.request", since_seconds=3600, limit=1,
+    )
+    assert len(rows) == 1
+    # Rows remain unscanned inside the window, so this is a partial view.
+    assert scan["truncated"] is True
+    assert scan["window_exhausted"] is False
+    assert scan["oldest_scanned_at"] is not None
+
+
+def test_scan_reports_complete_window_when_it_drains_it(audited_db):
+    """A limit larger than the window yields a complete, untruncated scan."""
+    config, _db_path, _now = audited_db
+    rows, scan = AuditLogger.query_db(
+        config, event_type="gateway.request", since_seconds=3600, limit=1_000,
+    )
+    assert len(rows) == 2  # two gateway.request events in the fixture
+    assert scan["truncated"] is False
+    assert scan["window_exhausted"] is True
+    assert scan["matched"] == 2
 
 
 def test_audit_route_is_registered_exactly_once(monkeypatch, tmp_path):

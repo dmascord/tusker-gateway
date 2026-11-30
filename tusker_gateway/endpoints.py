@@ -9631,6 +9631,11 @@ async def images_handler(request: web.Request) -> web.Response:
 
     except GatewayError as exc:
         logger.warning("Image generation request failed: %s", exc)
+        set_access_log_context(
+            request,
+            failure_class=exc.code or "provider_error",
+            error_detail=exc.message,
+        )
         return web.json_response(
             openai_error(exc.message, code=exc.code, error_type=exc.error_type),
             status=_media_error_status(exc),
@@ -9688,6 +9693,11 @@ async def tts_handler(request: web.Request) -> web.Response:
         return web.Response(body=audio_bytes, content_type=content_type)
     except GatewayError as exc:
         logger.warning("TTS request failed: %s", exc)
+        set_access_log_context(
+            request,
+            failure_class=exc.code or "provider_error",
+            error_detail=exc.message,
+        )
         return web.json_response(
             openai_error(exc.message, code=exc.code, error_type=exc.error_type),
             status=_media_error_status(exc),
@@ -9770,6 +9780,11 @@ async def transcription_handler(request: web.Request) -> web.Response:
         return web.json_response(result)
     except GatewayError as exc:
         logger.warning("transcription request failed: %s", exc)
+        set_access_log_context(
+            request,
+            failure_class=exc.code or "provider_error",
+            error_detail=exc.message,
+        )
         return web.json_response(
             openai_error(exc.message, code=exc.code, error_type=exc.error_type),
             status=_media_error_status(exc),
@@ -9837,6 +9852,11 @@ async def video_handler(request: web.Request) -> web.Response:
         return web.json_response(result)
     except GatewayError as exc:
         logger.warning("Video request failed: %s", exc)
+        set_access_log_context(
+            request,
+            failure_class=exc.code or "provider_error",
+            error_detail=exc.message,
+        )
         return web.json_response(
             openai_error(exc.message, code=exc.code, error_type=exc.error_type),
             status=_media_error_status(exc),
@@ -9931,6 +9951,11 @@ async def rerank_handler(request: web.Request) -> web.Response:
         return web.json_response(result)
     except GatewayError as exc:
         _emit(exc.code or "error")
+        set_access_log_context(
+            request,
+            failure_class=exc.code or "provider_error",
+            error_detail=exc.message,
+        )
         headers: dict[str, str] = {}
         retry_after = getattr(exc, "headers", {}).get("Retry-After")
         if retry_after is not None:
@@ -10032,6 +10057,11 @@ async def embeddings_handler(request: web.Request) -> web.Response:
         return web.json_response(result)
     except GatewayError as exc:
         _emit(exc.code or "error")
+        set_access_log_context(
+            request,
+            failure_class=exc.code or "provider_error",
+            error_detail=exc.message,
+        )
         headers: dict[str, str] = {}
         retry_after = getattr(exc, "headers", {}).get("Retry-After")
         if retry_after is not None:
