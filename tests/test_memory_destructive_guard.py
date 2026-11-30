@@ -1,13 +1,15 @@
 """Regression tests for the memory proxy's destructive-delete guard.
 
 Hindsight's ``DELETE /v1/default/banks/{bank}/memories`` clears EVERY memory
-unit in the bank, and ``DELETE /v1/default/banks/{bank}`` deletes the bank.
-Both are hard deletes with no undo endpoint. The gateway proxies the whole
+unit in the bank, ``DELETE .../observations`` clears every derived observation,
+and ``DELETE /v1/default/banks/{bank}`` deletes the bank. All three are hard
+deletes with no undo endpoint. The gateway proxies the whole
 ``/v1/default/banks/{bank}/{tail}`` shape straight through, so without a guard
 a single call wipes the bank by accident.
 
 The guard requires ``?confirm=clear-bank`` for a bank-wide delete and offers
-``?dry_run=1`` to report the blast radius. A per-id delete is not gated.
+``?dry_run=1`` to report the blast radius. There is no per-memory DELETE
+upstream at all, so the reversible single-memory PATCH is not gated.
 """
 from __future__ import annotations
 
@@ -179,25 +181,70 @@ async def test_deleting_the_bank_itself_also_requires_confirmation():
     finally:
         await client.close()
 
-
 @pytest.mark.asyncio
-async def test_single_memory_delete_is_not_gated():
-    api_key = "sk-memory-single-delete"
+async def test_observations_clear_is_also_gated():
+    """DELETE .../observations clears every derived observation bank-wide."""
+    api_key = "sk-memory-observations-clear"
     calls: list = []
     app = _memory_app(api_key, calls)
     client = await _client(app)
     try:
         response = await client.delete(
-            "/v1/default/banks/shared-code/memories/9a728478-bf4",
+            "/v1/default/banks/shared-code/observations",
+            headers={"Authorization": f"Bearer {api_key}"},
+        )
+        assert response.status == 409
+        assert calls == []
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_observations_clear_proceeds_with_confirmation():
+    api_key = "sk-memory-observations-confirmed"
+    calls: list = []
+    app = _memory_app(api_key, calls)
+    client = await _client(app)
+    try:
+        response = await client.delete(
+            "/v1/default/banks/shared-code/observations?confirm=clear-bank",
             headers={"Authorization": f"Bearer {api_key}"},
         )
         assert response.status == 200
-        assert len(calls) == 1
-        method, url, _kwargs = calls[0]
-        assert method == "DELETE"
-        assert url.endswith("/v1/default/banks/shared-code/memories/9a728478-bf4")
+        assert calls[0][0] == "DELETE"
+        # The confirm/dry_run controls must not be forwarded upstream.
+        assert "confirm" not in calls[0][1].split("?", 1)[1] if "?" in calls[0][1] else True
     finally:
         await client.close()
+
+
+@pytest.mark.asyncio
+async def test_per_memory_soft_retire_is_not_gated():
+    """PATCH {state:invalidated} soft-retires one memory; it must pass through.
+
+    Hindsight has no per-memory DELETE upstream (verified 2026-11-30:
+    /memories/{id} answers GET and PATCH only; DELETE answers 405), so the
+    supported way to remove one memory is the reversible PATCH.
+    """
+    api_key = "sk-memory-soft-retire"
+    calls: list = []
+    app = _memory_app(api_key, calls)
+    client = await _client(app)
+    try:
+        response = await client.patch(
+            "/v1/default/banks/shared-code/memories/9a728478-bf4",
+            headers={"Authorization": f"Bearer {api_key}"},
+            json={"state": "invalidated", "reason": "superseded"},
+        )
+        assert response.status == 200
+        method, url, kwargs = calls[0]
+        assert method == "PATCH"
+        assert url.endswith("/v1/default/banks/shared-code/memories/9a728478-bf4")
+        assert kwargs["json"] == {"state": "invalidated", "reason": "superseded"}
+    finally:
+        await client.close()
+
+
 
 
 @pytest.mark.asyncio

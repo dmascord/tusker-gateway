@@ -46,9 +46,8 @@ The upstream contract, read from Hindsight's own source
 (`/app/api/hindsight_api/api/http.py`):
 
 | Route | Effect |
-|---|---|
 | `DELETE /v1/default/banks/{bank}/memories` | clears every memory unit in the bank; optional `type` filter |
-| `DELETE /v1/default/banks/{bank}/memories/{memory_id}` | deletes one memory |
+| `GET` / `PATCH /v1/default/banks/{bank}/memories/{memory_id}` | read / curate one memory. **There is no per-memory DELETE**: `PATCH {"state":"invalidated"}` soft-retires one memory (reversible with `{"state":"valid"}`); `DELETE` on that path answers 405. Verified against the running Hindsight on 2026-11-30 and against its source (`/app/api/hindsight_api/api/http.py`). |
 | `DELETE /v1/default/banks/{bank}` | deletes the bank itself |
 
 None of them are reversible: no undo endpoint, no soft-delete flag
