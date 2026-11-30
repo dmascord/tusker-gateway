@@ -149,6 +149,11 @@ async def _guard_destructive_delete(
     """
     if request.method != "DELETE" or not _is_bank_wide_delete(suffix):
         return None
+    normalized = suffix.rstrip("/")
+    blast = (
+        "every derived observation in the bank" if normalized == "/observations"
+        else "every memory unit in the bank"
+    )
     confirm = (request.query.get("confirm") or "").strip()
     if confirm == _CLEAR_BANK_CONFIRM:
         return None
@@ -165,19 +170,19 @@ async def _guard_destructive_delete(
         return web.json_response({
             "dry_run": True,
             "bank": bank,
-            "would_delete": "all memory units in the bank",
+            "would_delete": blast,
             "memory_units": total,
             "message": (
-                f"Dry run: clearing bank '{bank}' would delete every memory unit in it"
-                + (f" ({total} currently)" if isinstance(total, int) else "")
+                f"Dry run: clearing bank '{bank}' would delete {blast}"
+                + (f" ({total} memories currently)" if isinstance(total, int) else "")
                 + ". Re-run with ?confirm=clear-bank to perform it."
             ),
         })
     return web.json_response({
         "error": {
             "message": (
-                f"Refusing to clear memory bank '{bank}': this deletes every memory unit "
-                "in it and cannot be undone. Re-run with ?confirm=clear-bank to proceed, "
+                f"Refusing to clear memory bank '{bank}': this deletes {blast} "
+                "and cannot be undone. Re-run with ?confirm=clear-bank to proceed, "
                 "or ?dry_run=1 to see what would be deleted."
             ),
             "code": _DESTRUCTIVE_ERROR,
