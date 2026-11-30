@@ -7962,6 +7962,16 @@ async def chat_completions_handler(request: web.Request) -> web.Response | web.S
                     status = "ratelimit_blocked"
                     if metrics is not None:
                         metrics.budget_blocks.inc({"kind": "ratelimit_blocked"})
+                    # Attribute the rejection in the audit chain. The cooldown
+                    # gate records its own reason, but a pre-dispatch
+                    # rejection carried no failure_class or error_detail, so
+                    # an operator could not tell rate limiting from budget
+                    # enforcement from any other pre-dispatch guard.
+                    set_access_log_context(
+                        request,
+                        failure_class="ratelimit_blocked",
+                        error_detail=rl.reason or "rate limit exceeded",
+                    )
                     _emit(status)
                     headers = {
                         "Retry-After": str(int(rl.retry_after) + 1),
@@ -7999,6 +8009,13 @@ async def chat_completions_handler(request: web.Request) -> web.Response | web.S
                     status = "budget_blocked"
                     if metrics is not None:
                         metrics.budget_blocks.inc({"kind": decision.cap_name or "unknown"})
+                    # Attribute the rejection in the audit chain, mirroring the
+                    # rate-limit branch above and the cooldown gate.
+                    set_access_log_context(
+                        request,
+                        failure_class="budget_blocked",
+                        error_detail=decision.reason or "budget exceeded",
+                    )
                     _emit(status)
                     headers = {"X-Tusker-Budget-Reason": decision.reason or "budget exceeded"}
                     return web.json_response(
@@ -9430,6 +9447,13 @@ async def _media_preflight(
                 headers={"Retry-After": "2"},
             )
         if not decision.allowed:
+            # Attribute the rejection in the audit chain, mirroring the chat
+            # path: a pre-dispatch 429 must say why it was refused.
+            set_access_log_context(
+                request,
+                failure_class="ratelimit_blocked",
+                error_detail=decision.reason or "rate limit exceeded",
+            )
             return web.json_response(
                 openai_error(
                     decision.reason or "rate limit exceeded",
@@ -9458,6 +9482,13 @@ async def _media_preflight(
                 headers={"Retry-After": "2"},
             )
         if not decision.allowed:
+            # Attribute the rejection in the audit chain, mirroring the chat
+            # path: a pre-dispatch 429 must say why it was refused.
+            set_access_log_context(
+                request,
+                failure_class="budget_blocked",
+                error_detail=decision.reason or "budget exceeded",
+            )
             return web.json_response(
                 openai_error(
                     decision.reason or "budget exceeded",

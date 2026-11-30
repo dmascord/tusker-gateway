@@ -126,6 +126,26 @@ than the caller's `limit` before dropping non-matching rows; filtering after
 the `LIMIT` would let newer successes hide older failures behind a small
 result limit.
 
+## Attributing a rejection
+
+Every `gateway.request` event carries the gateway's own routing context,
+including `failure_class` and `error_detail`. These name why a request was
+refused, so an operator can triage a burst of 429s from the chain alone
+rather than by reading the deployment environment.
+
+The pre-dispatch guards each record their own reason:
+
+| `failure_class` | Set by | `error_detail` |
+|---|---|---|
+| `provider_cooldown` | the cooldown gate | `<provider>/<model> is in cooldown` |
+| `ratelimit_blocked` | the per-key rate limiter | the limit policy (`rate limit exceeded (refill 10.0/s, burst 20.0)`) |
+| `budget_blocked` | the budget tracker | the exceeded cap |
+
+The rate-limit and budget guards previously discarded their reason, so their
+events carried only a bare 429 status and were indistinguishable from each
+other and from any other pre-dispatch guard. A burst of 429s in the chain was
+therefore unattributable without inspecting the running configuration.
+
 ## Rationale and trade-offs
 
 - **Removes the shared-file lock:** no `flock` over NFS, so stale share-manager

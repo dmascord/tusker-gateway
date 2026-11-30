@@ -462,22 +462,25 @@ _RESET_SECONDS_FIELD_RE = re.compile(
 
 _COMPOUND_DURATION_RE = re.compile(
     r"\b("
-    r"\d+(?:\.\d+)?ms"
-    r"|\d+(?:\.\d+)?h(?:\d+(?:\.\d+)?m)?(?:\d+(?:\.\d+)?s(?:\d+ms)?)?"
-    r"|\d+(?:\.\d+)?m(?:\d+(?:\.\d+)?s(?:\d+ms)?)?"
-    r"|\d+(?:\.\d+)?s(?:\d+ms)?"
+    r"\d+(?:\.\d+)?d(?:\s*\d+(?:\.\d+)?h)?(?:\s*\d+(?:\.\d+)?m)?"
+    r"(?:\s*\d+(?:\.\d+)?s(?:\s*\d+ms)?)?"
+    r"|\d+(?:\.\d+)?ms"
+    r"|\d+(?:\.\d+)?h(?:\s*\d+(?:\.\d+)?m)?(?:\s*\d+(?:\.\d+)?s(?:\s*\d+ms)?)?"
+    r"|\d+(?:\.\d+)?m(?:\s*\d+(?:\.\d+)?s(?:\s*\d+ms)?)?"
+    r"|\d+(?:\.\d+)?s(?:\s*\d+ms)?"
     r")\b",
     re.IGNORECASE,
 )
-_DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)(h|ms|m|s)", re.IGNORECASE)
+_DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)(d|h|ms|m|s)", re.IGNORECASE)
 
 
 def _compound_duration_seconds(text: str) -> float | None:
-    """Convert a compound duration like ``15h45m48.711411753s`` to seconds.
+    """Convert a compound duration like ``15d8h45m48.7s`` to seconds.
 
     Providers emit Go/ISO-style durations in quota-exhaustion bodies:
     ``26s`` (per-minute quota), ``2m5s``, ``15h45m48.7s`` (per-day quota),
-    ``250ms``. Returns ``None`` when no duration component parses.
+    ``15d8h`` (monthly quota), and ``250ms``. Returns ``None`` when no
+    duration component parses.
     """
     total = 0.0
     matched = False
@@ -487,7 +490,9 @@ def _compound_duration_seconds(text: str) -> float | None:
         except ValueError:
             return None
         matched = True
-        if unit.lower() == "h":
+        if unit.lower() == "d":
+            total += amount * 86400.0
+        elif unit.lower() == "h":
             total += amount * 3600.0
         elif unit.lower() == "m":
             total += amount * 60.0
