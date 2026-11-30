@@ -52,7 +52,9 @@ data:
 
     REPO_ROOT = Path(__file__).resolve().parents[1]
 
-    # Dockerfile ARG name -> npm package.
+    # Dockerfile ARG name -> npm package. The kilo CLI was retired (2026-11-30):
+    # kilo routes are served by the kilo HTTP provider, not a CLI subprocess, so
+    # there is no kilo package to track.
     PACKAGES = {
         "CLAUDE_CODE_CLI_VERSION": "@anthropic-ai/claude-code",
         "OPENCODE_CLI_VERSION": "@opencode/cli",
@@ -141,9 +143,9 @@ spec:
             env:
             # Keep in sync with the Dockerfile ARGs (test_cli_drift_wiring).
             - name: CLAUDE_CODE_CLI_VERSION
-              value: "2.1.319"
+              value: "2.1.332"
             - name: OPENCODE_CLI_VERSION
-              value: "2.2.6"
+              value: "2.4.2"
             volumeMounts:
             - name: script
               mountPath: /check

@@ -6,6 +6,11 @@ FROM node:22-bookworm-slim AS cli-tools
 ARG CLAUDE_CODE_CLI_VERSION=2.1.319
 ARG OPENCODE_CLI_VERSION=2.2.6
 
+# The kilo CLI was retired (2026-11-30): the kilo routes in the code and swarm
+# pools are served by the kilo HTTP provider (api.kilo.ai/api/openrouter), not
+# by a CLI subprocess, and nothing routes to the kilo worker. See
+# docs/incidents/2026-11-30-shared-code-bank-wipe.md and
+# docs/agent-workspaces.md for the surrounding work.
 RUN npm install --global --no-audit --no-fund \
       "@anthropic-ai/claude-code@${CLAUDE_CODE_CLI_VERSION}" \
       "@opencode/cli@${OPENCODE_CLI_VERSION}" \

@@ -30,6 +30,70 @@ Verified end to end on 2026-11-30: `opencode run` inside the pod returned
 `principal=sillage-agent-workspace`, `requested_model=hermes-code`,
 `pool=code`, `route_kind=pool`, `status=200`.
 
+## Long-term memory (the `shared-code` bank)
+
+The agent's long-term memory is the shared Hindsight bank `shared-code` — the
+same one your local OpenCode and OMP already use through
+`memory.tusker.net.au`.
+
+```
+OpenCode ──stdio MCP──> hindsight_mcp_bridge.mjs (in the pod)
+                             └─HTTP, Bearer──> Tusker gateway
+                                                   └─> hindsight (bank shared-code)
+```
+Note: the memory traffic also makes the kilo CLI worker redundant — the same
+code pool is reachable over HTTP from any harness, so the CLI subprocess path
+was retired the same day (see
+`docs/incidents/2026-11-30-kilo-cli-retirement.md`).
+
+The bridge is required, not decoration:
+
+- **Hindsight's own `/mcp` endpoint is unauthenticated.** `tools/list` and
+  `list_banks` both succeed with no `Authorization` header (verified
+  2026-11-30). Anything that can reach it can read and write every bank.
+- **The gateway enforces identity on the memory API**: scopes
+  (`memory:read` / `memory:write`) and the per-identity bank allowlist. A
+  request for a bank outside the allowlist is refused with 403.
+- **The pod has no route to hindsight**: the `hindsight` namespace admits
+  only `app=tusker-gateway` from `hermes`
+  (NetworkPolicy `hindsight-api-from-gateway`).
+
+So the bridge speaks MCP on stdio (what OpenCode expects) and REST on the
+gateway (what is actually authenticated). The gateway URL is the in-cluster
+service, so memory traffic never leaves the cluster.
+
+Tools exposed: `hindsight_recall`, `hindsight_reflect`, `hindsight_retain`,
+`hindsight_list`.
+
+The MCP server is declared in the seeded `opencode.json`, so it is available
+in every OpenCode session without per-conversation selection. Verified on
+2026-11-30 through a Sillage conversation created with `mcpServers: []`: the
+server connected (`external: true`) and the agent called
+`hindsight_hindsight_recall`.
+
+### Destructive deletes
+
+`DELETE /v1/default/banks/{bank}/memories` **clears every memory unit in the
+bank** upstream (its only filter is the optional fact type), and
+`DELETE /v1/default/banks/{bank}` deletes the bank. Both are hard deletes:
+no undo endpoint, no soft-delete flag, and recovery means restoring a
+Longhorn backup of the whole Postgres volume.
+
+The gateway now refuses a bank-wide delete unless the caller sends
+`?confirm=clear-bank`, and offers `?dry_run=1` to report the blast radius
+without deleting. A per-id delete (`DELETE .../memories/{memory_id}`) is not
+gated — it names exactly one memory. See
+`tests/test_memory_destructive_guard.py`.
+
+This guard exists because the unguarded proxy did exactly what its name
+says: a `DELETE` to clear one memory during cleanup wiped the whole
+`shared-code` bank (1,255 units, 73 documents, 14,992 links) on 2026-11-30.
+It was recovered from Longhorn backup `backup-3f27784cc50849f3`
+(2026-11-29 04:02) by restoring the volume to a scratch PVC and
+re-inserting only the `shared-code` rows, so the `tusker-omp` bank and the
+244 units written after the backup were preserved. The guard was added
+immediately afterwards.
+
 ## What was deliberately not deployed
 
 An earlier draft proposed OpenWebUiCode (a .NET/Blazor fork of Open WebUI) as
