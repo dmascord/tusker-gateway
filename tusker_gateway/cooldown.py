@@ -696,13 +696,17 @@ def _seconds_until_absolute_reset(body: str, *, now: float | None = None) -> flo
 
 
 # Upstream rejections that describe the request rather than provider health:
-# unknown or unavailable model, oversized input, malformed body, unsupported
-# parameter. Media handlers apply this before recording a failure, because one
-# bad model name previously cooled every embedding and rerank backend and the
-# provider-wide window then made the whole surface answer 503 for an hour.
-# The chat path keeps the existing permanent-error policy; it validates models
-# against the catalog before dispatch.
-REQUEST_LEVEL_STATUSES = frozenset({400, 404, 405, 409, 413, 414, 415, 422})
+# malformed body, unsupported parameter, oversized input. Media handlers apply
+# this before recording a failure, because one bad model name previously
+# cooled every embedding and rerank backend and the provider-wide window then
+# made the whole surface answer 503 for an hour.
+#
+# 404 is deliberately absent: an upstream 404 on a model endpoint means the
+# model is retired or delisted, and the route must still be pruned by
+# ``mark_permanently_failed`` on every path. (Chat resolves unknown models
+# catalog-side before dispatch, so a 404 here is always evidence about the
+# route.)
+REQUEST_LEVEL_STATUSES = frozenset({400, 405, 409, 413, 414, 415, 422})
 
 
 def is_request_level_error(exc: Any) -> bool:

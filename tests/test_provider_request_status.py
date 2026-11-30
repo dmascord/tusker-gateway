@@ -119,3 +119,30 @@ def test_request_level_error_is_classified_without_an_exception_instance():
         upstream_body = '{"error":{"message":"usage limit reached"}}'
 
     assert not is_request_level_error(_Quota())
+
+
+def test_404_is_not_request_level_for_route_pruning():
+    """A 404 must keep pruning the route, not skip provider-health accounting.
+
+    ``is_request_level_error`` drives media cooldowns; the chat failover gates
+    on the ``ProviderRequestError`` type instead. Both must agree that a bare
+    404 is evidence about the route: it means the model is retired or
+    delisted, so ``mark_permanently_failed`` has to run.
+    """
+    exc = _check(404, '{"error":{"message":"Model unavailable"}}')
+
+    assert isinstance(exc, ProviderError)
+    assert not isinstance(exc, ProviderRequestError)
+    # The shared predicate must not call a bare 404 request-level, or a
+    # media failure would skip the route's cooldown/pruning accounting.
+    assert not is_request_level_error(exc)
+
+
+def test_chat_and_media_share_the_same_request_level_set():
+    """The chat status set and the shared predicate agree on membership."""
+    from tusker_gateway.cooldown import REQUEST_LEVEL_STATUSES
+    from tusker_gateway.passthrough import _CHAT_REQUEST_LEVEL_STATUSES
+
+    assert 404 not in REQUEST_LEVEL_STATUSES
+    assert 404 not in _CHAT_REQUEST_LEVEL_STATUSES
+    assert _CHAT_REQUEST_LEVEL_STATUSES <= REQUEST_LEVEL_STATUSES | {400, 402}

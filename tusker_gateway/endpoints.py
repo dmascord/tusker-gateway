@@ -48,6 +48,7 @@ from tusker_gateway.errors import (
     ProviderCapacityError,
     ProviderEmptyStreamError,
     ProviderError,
+    ProviderRequestError,
     ProviderFailoverError,
     ProviderRouteDisabledError,
     ProviderStreamClosedError,
@@ -5748,12 +5749,19 @@ async def _call_with_pool_fallback(
             # generic operation_not_permitted error.
             raise
         except Exception as exc:
-            _quarantine_tool_response_failure(config, provider, model, exc)
-            _quarantine_stream_loop(config, provider, model, exc)
+            # Only errors the gateway deliberately mapped to a client status
+            # (``ProviderRequestError``) skip provider-health accounting. A
+            # bare 404 stays a ProviderError on purpose: it means the model is
+            # gone and the route must still be pruned by
+            # ``_mark_permanently_failed``.
+            request_level = isinstance(exc, ProviderRequestError)
+            if not request_level:
+                _quarantine_tool_response_failure(config, provider, model, exc)
+                _quarantine_stream_loop(config, provider, model, exc)
             if breaker is not None:
-                if getattr(exc, "upstream_status", None) == 413:
-                    # Request-level: learn the ceiling, skip the cooldown.
-                    if payload_bytes > 0:
+                if request_level:
+                    # Request-level: learn the payload ceiling, skip cooldown.
+                    if getattr(exc, "upstream_status", None) == 413 and payload_bytes > 0:
                         await asyncio.to_thread(
                             breaker.record_rejected_payload,
                             provider, model, payload_bytes,
@@ -5765,7 +5773,8 @@ async def _call_with_pool_fallback(
                         model,
                         cooldown_secs=_cooldown_for_exc(exc),
                     )
-            _mark_permanently_failed(exc, provider, model)
+            if not request_level:
+                _mark_permanently_failed(exc, provider, model)
             if request is not None:
                 set_access_log_context(
                     request,
