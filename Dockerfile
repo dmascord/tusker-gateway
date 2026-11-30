@@ -3,8 +3,8 @@
 # Python-based gateway image.
 FROM node:22-bookworm-slim AS cli-tools
 
-ARG CLAUDE_CODE_CLI_VERSION=2.1.319
-ARG OPENCODE_CLI_VERSION=2.2.6
+ARG CLAUDE_CODE_CLI_VERSION=2.1.332
+ARG OPENCODE_CLI_VERSION=2.4.2
 
 # The kilo CLI was retired (2026-11-30): the kilo routes in the code and swarm
 # pools are served by the kilo HTTP provider (api.kilo.ai/api/openrouter), not
