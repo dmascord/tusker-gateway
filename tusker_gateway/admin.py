@@ -1827,7 +1827,6 @@ def register_admin_config_routes(app: web.Application) -> None:
     app.router.add_get("/admin/config", admin_config)
     app.router.add_get("/admin/captures", admin_captures)
     app.router.add_get("/admin/captures/{capture_id}", admin_capture_detail)
-    app.router.add_get("/admin/audit/events", admin_audit_events)
     app.router.add_post("/admin/keys", admin_keys_create)
     app.router.add_put("/admin/keys/{fingerprint}", admin_keys_update)
     app.router.add_delete("/admin/keys/{fingerprint}", admin_keys_delete)

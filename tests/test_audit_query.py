@@ -158,3 +158,30 @@ def test_status_filter_is_not_hidden_by_newer_successes(audited_db):
         limit=5, status_min=400,
     )
     assert [r["payload"]["request_id"] for r in rows] == ["req_bad"]
+
+
+def test_audit_route_is_registered_exactly_once(monkeypatch, tmp_path):
+    """The route must not be registered in two places.
+
+    ``app.py`` registers the admin read routes unconditionally, and the
+    config-runtime startup path calls ``register_admin_config_routes`` again.
+    A route added to both would be registered twice once config runtime is
+    enabled, which aiohttp resolves by first match — an ambiguous route that
+    silently diverges from the intended handler.
+    """
+    monkeypatch.setenv("API_KEYS", "factory-route-test-key")
+    monkeypatch.setenv("TUSKER_STATE_DATABASE_URL", f"sqlite:///{tmp_path}/state.db")
+    monkeypatch.setenv("TUSKER_CONFIG_DATABASE_ENABLED", "0")
+
+    from tusker_gateway.admin import register_admin_config_routes
+    from tusker_gateway.app import create_app
+
+    app = create_app()
+    register_admin_config_routes(app)
+
+    paths = [
+        resource.canonical
+        for resource in app.router.resources()
+        if getattr(resource, "canonical", "") == "/admin/audit/events"
+    ]
+    assert len(paths) == 1, paths
