@@ -136,8 +136,10 @@ and PostgreSQL), so the query looks back further than the caller's `limit`
 before dropping non-matching rows — otherwise newer successes would hide
 older failures behind a small result limit.
 
-The Sillage pod has no `curl`, `jq` or `psql`, so the schedule prompt uses
-`node -e` with `fetch` instead of a shell client.
+The Sillage pod has no `curl`, `jq`, `psql` or `python3` — only `node`. The
+schedule prompt therefore uses `node -e` with `fetch` for every HTTP call,
+and says so explicitly so the agent does not waste turns on missing
+binaries.
 
 ### Granting the scope
 
