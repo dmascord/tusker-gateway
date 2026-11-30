@@ -29,7 +29,9 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
-# Dockerfile ARG name -> npm package.
+# Dockerfile ARG name -> npm package. The kilo CLI was retired (2026-11-30):
+# kilo routes are served by the kilo HTTP provider, not a CLI subprocess, so
+# there is no kilo package to track.
 PACKAGES = {
     "CLAUDE_CODE_CLI_VERSION": "@anthropic-ai/claude-code",
     "OPENCODE_CLI_VERSION": "@opencode/cli",
