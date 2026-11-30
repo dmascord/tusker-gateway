@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import os
 import re
 from dataclasses import dataclass, field
@@ -204,6 +205,53 @@ class PIIRedactionGuard:
 
 
 
+def _seal_json_string_leaves(text: str, tokenizer: Any) -> str:
+    """Seal secrets inside a JSON document without corrupting its escapes.
+
+    ``tool_calls[*].function.arguments`` is a JSON document. Sealing the raw
+    text matches an email that sits immediately after an escaped newline:
+    the document contains the two characters backslash-n, and the email regex
+    starts matching at that ``n`` position. Substituting a ``u@``-style alias
+    there yields ``...\\u@...``, which is an invalid ``\\uXXXX`` escape once the
+    provider parses ``arguments``.
+
+    That is the 2026-11-30 failure (req_6fff2aa9fa234a69): a replayed tool
+    call reached 24 candidates with unparseable arguments and burned them all.
+
+    Sealing each JSON string value on its own and re-serializing keeps every
+    escape valid, whatever the replacement contains. Text that is not a JSON
+    document keeps the previous whole-string behaviour.
+    """
+    if tokenizer is None or not text:
+        return text
+    try:
+        document = json.loads(text)
+    except (TypeError, ValueError):
+        return tokenizer.tokenize_text(text)
+    if not isinstance(document, (dict, list)):
+        return tokenizer.tokenize_text(text)
+
+    def walk(node: Any) -> Any:
+        if isinstance(node, str):
+            return tokenizer.tokenize_text(node)
+        if isinstance(node, dict):
+            return {key: walk(value) for key, value in node.items()}
+        if isinstance(node, list):
+            return [walk(value) for value in node]
+        return node
+
+    sealed = walk(document)
+    # Preserve the caller's exact bytes when nothing was redacted. Some
+    # clients sign or fingerprint the arguments string, and tests pin that a
+    # no-op guard leaves the body untouched.
+    if sealed == document:
+        return text
+    # Keep the source's whitespace style so restoring an alias remains
+    # byte-exact (some callers replay tool arguments verbatim).
+    separators = (", ", ": ") if '", "' in text or '": ' in text else (",", ":")
+    return json.dumps(sealed, ensure_ascii=False, separators=separators)
+
+
 @dataclass
 class SecretRedactionGuard:
     """Hide secrets from upstream by sealing them into reversible tokens.
@@ -252,7 +300,7 @@ class SecretRedactionGuard:
                 if isinstance(call, dict):
                     fn = call.get("function")
                     if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
-                        sealed = self.tokenizer.tokenize_text(fn["arguments"])
+                        sealed = _seal_json_string_leaves(fn["arguments"], self.tokenizer)
                         if sealed != fn["arguments"]:
                             changed = True
                             new_calls.append({**call, "function": {**fn, "arguments": sealed}})
@@ -262,7 +310,7 @@ class SecretRedactionGuard:
                 updates["tool_calls"] = new_calls
         fn = msg.get("function_call")
         if isinstance(fn, dict) and isinstance(fn.get("arguments"), str):
-            sealed = self.tokenizer.tokenize_text(fn["arguments"])
+            sealed = _seal_json_string_leaves(fn["arguments"], self.tokenizer)
             if sealed != fn["arguments"]:
                 changed = True
                 fn = {**fn, "arguments": sealed}
