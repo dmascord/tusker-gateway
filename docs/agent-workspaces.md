@@ -139,6 +139,33 @@ older failures behind a small result limit.
 The Sillage pod has no `curl`, `jq` or `psql`, so the schedule prompt uses
 `node -e` with `fetch` instead of a shell client.
 
+### Granting the scope
+
+The identity profile lives in the `TUSKER_IDENTITIES_JSON` key of the
+`hermes/tusker-env-vault` Secret, alongside the existing
+`tusker-gateway-admin` profile. The agent's key is the `sillage-gateway-key`
+Secret. To grant the agent the diagnostics scope, add a profile keyed by the
+SHA-256 fingerprint of the agent's key:
+
+```json
+{
+  "3923ccd139ee96773e0af794603506b7f95976e072a068d4cc393144370c8ce3": {
+    "principal": "sillage-agent",
+    "tenant": "operations",
+    "scopes": ["diagnostics:read"]
+  }
+}
+```
+
+The fingerprint is `sha256(TUSKER_GATEWAY_API_KEY)`; it is a public
+identifier, not a secret. `scopes` must stay `["diagnostics:read"]` — adding
+`admin:read` would also expose `/admin/keys` and the config snapshot.
+
+This Secret is covered by the repository's destructive-action policy, so
+changing it needs operator approval. The alternative is a dedicated
+`/admin/audit/events` bearer key in `API_KEYS` with its own profile, which
+keeps the agent's credential separate from the admin key entirely.
+
 Two findings from that run worth acting on:
 
 - The pod image has **no Python** (it is a Node base), so the agent
