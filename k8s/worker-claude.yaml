@@ -6,9 +6,9 @@ metadata:
   labels:
     app: tusker-claude-worker
   annotations:
-    tusker.net.au/commit: fb893d51aea9bb53c62a4dbabbee387450461e69
-    tusker.net.au/image-tag: swarm-alpine-fb893d51aea9bb53c62a4dbabbee387450461e69
-    tusker.net.au/image-digest: sha256:49e4ce3bc597bb2a91e6c2ba9e8d09cd39ad0529e930ceb11df1c580e31f0e65
+    tusker.net.au/commit: 0c3676b8538c497f40f3bf81d93f4580334b8d14
+    tusker.net.au/image-tag: swarm-alpine-0c3676b8538c497f40f3bf81d93f4580334b8d14
+    tusker.net.au/image-digest: sha256:1a3e9ea211665fba24876861868dfefc6211605e85452750b88afa58c4be1b3e
 spec:
   replicas: 1
   selector:
@@ -26,7 +26,7 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
       containers:
       - name: tusker-claude-worker
-        image: registry.tusker.net.au:5000/tusker-gateway@sha256:49e4ce3bc597bb2a91e6c2ba9e8d09cd39ad0529e930ceb11df1c580e31f0e65
+        image: registry.tusker.net.au:5000/tusker-gateway@sha256:1a3e9ea211665fba24876861868dfefc6211605e85452750b88afa58c4be1b3e
         imagePullPolicy: Always
         command: ["tini", "--", "python", "-m", "tusker_gateway.worker"]
         envFrom:
