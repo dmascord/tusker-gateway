@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import tempfile
 import threading
 from typing import Any
 
@@ -33,6 +34,8 @@ from tusker_gateway.catalog import (
     advertised_output_modalities,
     advertised_tool_support,
     catalog_refresh_loop,
+    extract_codex_context_window,
+    extract_published_context_window,
     researched_input_modalities,
 )
 from tusker_gateway.heavyweight import is_heavyweight
@@ -240,7 +243,12 @@ async def test_codex_catalog_parses_models():
             {"slug": "gpt-5.6-sol", "visibility": "list"},
             {"slug": "gpt-5.6-terra", "visibility": "list"},
             {"slug": "gpt-reserve", "visibility": "hide"},   # should be dropped
-            {"slug": "gpt-5.6-luna", "visibility": "list"},
+            {
+                "slug": "gpt-5.6-luna",
+                "visibility": "list",
+                "context_window": 272_000,
+                "max_context_window": 872_000,
+            },
         ]
     }
     session = FakeSession({"default": FakeResponse(200, body)})
@@ -251,6 +259,24 @@ async def test_codex_catalog_parses_models():
     assert "gpt-5.6-terra" in slugs
     assert "gpt-5.6-luna" in slugs
     assert "gpt-reserve" not in slugs  # visibility=hide filtered
+    luna = next(entry for entry in entries if entry.model == "gpt-5.6-luna")
+    assert luna.context_window == 872_000
+
+
+def test_codex_context_window_prefers_maximum_over_default():
+    model = {
+        "slug": "gpt-5.6-luna",
+        "context_window": 272_000,
+        "max_context_window": 872_000,
+    }
+    assert extract_codex_context_window(model) == 872_000
+    assert extract_published_context_window(model) == 272_000
+
+
+def test_context_extractor_does_not_treat_output_limit_as_context_window():
+    assert extract_published_context_window(
+        {"top_provider": {"max_completion_tokens": 272_000}}
+    ) is None
 
 
 @pytest.mark.asyncio
@@ -2409,3 +2435,60 @@ def test_auto_catalog_excludes_non_text_output_logged():
         (m["provider"], m["model"]) for m in pm.pools["code"].models
     }
     assert pm.pools["code"].models == []
+
+
+def test_premium_pool_auto_catalog_adopts_codex_astra():
+    """gpt-6-astra is discovered through the Codex catalog in the premium pool.
+
+    Astra is classified heavyweight, so the cheap-tier pools (code, privacy)
+    must keep excluding it. The premium pool opts into the authenticated
+    Codex catalog, which is what lets a newly published Codex slug reach
+    production without a static pool edit.
+    """
+    from tusker_gateway.config import PoolConfig
+    from tusker_gateway.pools import PoolManager
+
+    cfg = {
+        "pools": {
+            "premium": PoolConfig(
+                name="premium",
+                models=[{"provider": "openai-codex", "model": "gpt-5.6-sol"}],
+                auto_catalog=True,
+                auto_catalog_providers=["openai-codex"],
+                heavyweight_only=True,
+            ),
+            "code": PoolConfig(
+                name="code",
+                models=[],
+                auto_catalog=True,
+                auto_catalog_providers=["openai-codex"],
+            ),
+        },
+        "provider_api_keys": {"openai-codex": "k"},
+        "quality_db_path": tempfile.mktemp(suffix=".db"),
+    }
+    manager = PoolManager(cfg)
+    registry = CatalogRegistry()
+    codex = CodexCatalog()
+    codex._entries = [
+        CatalogEntry(
+            provider="openai-codex",
+            model="gpt-6-astra",
+            context_window=872_000,
+        ),
+        CatalogEntry(
+            provider="openai-codex",
+            model="gpt-5.6-luna",
+            context_window=872_000,
+        ),
+    ]
+    registry.register("openai-codex", codex)
+    manager.catalog_registry = registry
+    manager.extend_pools_with_auto_catalog()
+
+    premium = {(m["provider"], m["model"]) for m in manager.pools["premium"].models}
+    assert ("openai-codex", "gpt-6-astra") in premium
+    # The premium pool is heavyweight-only: the light Luna slug stays out.
+    assert ("openai-codex", "gpt-5.6-luna") not in premium
+    # The cheap code pool drops heavyweight routes entirely.
+    assert manager.pools["code"].models == []

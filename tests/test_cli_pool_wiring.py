@@ -61,6 +61,12 @@ def test_code_pool_opts_into_opencode_cli_auto_catalog():
     assert "opencode-cli" not in privacy["auto_catalog_providers"]
     assert "opencode-cli" not in premium["auto_catalog_providers"]
 
+def test_premium_pool_opts_into_codex_auto_catalog():
+    premium = json.loads(_deployment_env()["TUSKER_POOL_PREMIUM"]["value"])
+
+    assert premium["auto_catalog"] is True
+    assert "openai-codex" in premium["auto_catalog_providers"]
+
 def test_privacy_pool_prefers_local_route_but_keeps_apim_fallback():
     """APIM remains ZDR-eligible without competing equally with local MLX."""
     privacy = json.loads(_deployment_env()["TUSKER_POOL_PRIVACY"]["value"])
@@ -72,3 +78,36 @@ def test_privacy_pool_prefers_local_route_but_keeps_apim_fallback():
     assert routes[("mlx-mac", "qwen3.8-27b")]["weight"] == 1.0
     assert routes[("apim", "gpt-5.6-luna")]["weight"] == 0.05
     assert privacy["zdr"] is True
+
+
+def test_codex_gpt_6_luna_is_a_static_route_in_code_and_privacy():
+    """gpt-6-luna is absent from the Codex catalog but served by the backend.
+
+    The Codex catalog publishes gpt-5.6-luna, gpt-5.6-sol, gpt-5.6-terra and
+    gpt-6-astra, but not gpt-6-luna. A direct Codex response request with
+    that slug returns 200 and the response reports the same model, while a
+    bogus slug is rejected with model_not_found. Auto-catalog therefore
+    cannot discover it and the route must be configured statically.
+    """
+    env = _deployment_env()
+    code = json.loads(env["TUSKER_POOL_CODE"]["value"])
+    privacy = json.loads(env["TUSKER_POOL_PRIVACY"]["value"])
+
+    code_routes = {(item["provider"], item["model"]) for item in code["models"]}
+    privacy_routes = {
+        (item["provider"], item["model"]): item for item in privacy["models"]
+    }
+
+    assert ("openai-codex", "gpt-6-luna") in code_routes
+    assert ("openai-codex", "gpt-6-luna") in privacy_routes
+    # The privacy pool needs the image modality declared: the model accepts
+    # image input, and an undeclared modality would exclude the route from
+    # image-bearing requests.
+    assert privacy_routes[("openai-codex", "gpt-6-luna")]["input_modalities"] == [
+        "text",
+        "image",
+    ]
+    # It must not displace the local MLX routes in the privacy pool: a low
+    # weight reduces its selection probability within the top quality tier.
+    assert privacy_routes[("openai-codex", "gpt-6-luna")]["weight"] == 0.05
+    assert privacy_routes[("mlx-mac", "qwen3.8-27b")]["weight"] == 1.0

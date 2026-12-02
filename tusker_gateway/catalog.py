@@ -755,7 +755,7 @@ class CodexCatalog(CatalogClient):
                 provider="openai-codex",
                 model=slug.strip(),
                 raw=m,
-                context_window=extract_published_context_window(m),
+                context_window=extract_codex_context_window(m),
             ))
         return out
 
@@ -1439,10 +1439,9 @@ def extract_published_context_window(model_info: dict[str, Any]) -> int | None:
             return value
     top = model_info.get("top_provider")
     if isinstance(top, dict):
-        for key in ("context_length", "max_completion_tokens"):
-            value = _to_positive_int(top.get(key))
-            if value is not None:
-                return value
+        value = _to_positive_int(top.get("context_length"))
+        if value is not None:
+            return value
     limit = model_info.get("limit")
     if isinstance(limit, dict):
         for key in ("context", "input"):
@@ -1456,6 +1455,35 @@ def extract_published_context_window(model_info: dict[str, Any]) -> int | None:
             if value is not None:
                 return value
     return None
+
+
+def extract_codex_context_window(model_info: dict[str, Any]) -> int | None:
+    """Return the Codex catalog's advertised maximum context window.
+
+    The Codex model catalog publishes two different numbers per model:
+    ``context_window`` is the default window Codex starts a session with,
+    and ``max_context_window`` is the advertised ceiling for that account.
+    A live capture of ``chatgpt.com/backend-api/codex/models`` (2026-12-02)
+    shows every Codex slug — including ``gpt-5.6-luna`` — publishing
+    ``context_window: 272000`` alongside ``max_context_window: 872000``.
+
+    Reading only ``context_window`` made the gateway treat a 272K-token
+    default as the model's ceiling, so a 272,699-token prompt was filtered
+    out of the privacy pool on ``openai-codex/gpt-5.6-luna``. The gateway
+    now uses the advertised maximum for admission; upstream acceptance of a
+    particular request is still separately subject to provider capacity and
+    request-specific limits.
+
+    The advertised maximum is read from every catalog refresh rather than
+    hardcoded, so an originator- or account-specific cap that upstream lowers
+    still wins.
+    """
+    if not isinstance(model_info, dict):
+        return None
+    ceiling = _to_positive_int(model_info.get("max_context_window"))
+    if ceiling is not None:
+        return ceiling
+    return extract_published_context_window(model_info)
 
 def is_free_openrouter_model(model_info: dict[str, Any]) -> bool:
     """Return whether OpenRouter explicitly prices both token directions at zero."""
