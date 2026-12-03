@@ -45,6 +45,7 @@ _ROUTE_SCOPES = {
     ("GET", "/admin/breakers"): "admin:read",
     ("GET", "/admin/keys"): "admin:read",
     ("GET", "/admin/usage"): "admin:read",
+    ("GET", "/admin/audit/events"): "diagnostics:read",
     ("POST", "/v1/memory/retain"): "memory:write",
     ("POST", "/v1/memory/recall"): "memory:read",
     ("GET", "/v1/memory/list"): "memory:read",

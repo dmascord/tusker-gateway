@@ -6,7 +6,7 @@ from becoming a retry storm and records enough usage data to diagnose it
 without retaining request bodies or credentials.
 """
 from __future__ import annotations
-
+import hashlib
 import asyncio
 import collections
 import logging
@@ -406,8 +406,15 @@ def default_provider_usage_db_path(quality_db_path: str) -> str:
     return str(Path(quality_db_path).with_name("provider_usage.db"))
 
 
+def caller_fingerprint_for(caller_key: str | None) -> str | None:
+    """Return a stable non-secret identifier for an authenticated caller."""
+    if not caller_key:
+        return None
+    return hashlib.sha256(str(caller_key).encode("utf-8")).hexdigest()
+
+
 class ProviderUsageDB:
-    """Daily provider/model counters without request content or credentials."""
+    """Daily provider/model counters with bounded session attribution."""
 
     def __init__(self, path: str):
         self.path = path
@@ -439,6 +446,29 @@ class ProviderUsageDB:
                 )
                 """
             )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS provider_usage_sessions (
+                    usage_day TEXT NOT NULL,
+                    session_fingerprint TEXT NOT NULL,
+                    caller_fingerprint TEXT NOT NULL DEFAULT '',
+                    group_name TEXT NOT NULL,
+                    provider TEXT NOT NULL,
+                    model TEXT NOT NULL,
+                    requests INTEGER NOT NULL DEFAULT 0,
+                    successes INTEGER NOT NULL DEFAULT 0,
+                    failures INTEGER NOT NULL DEFAULT 0,
+                    capacity_rejections INTEGER NOT NULL DEFAULT 0,
+                    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    completion_tokens INTEGER NOT NULL DEFAULT 0,
+                    updated_at REAL NOT NULL,
+                    PRIMARY KEY (
+                        usage_day, session_fingerprint, caller_fingerprint,
+                        group_name, provider, model
+                    )
+                )
+                """
+            )
             connection.commit()
 
     def record(
@@ -452,11 +482,25 @@ class ProviderUsageDB:
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
         usage_day: str | None = None,
+        session_id: str | None = None,
+        caller_fingerprint: str | None = None,
     ) -> None:
-        """Add one request outcome to today's aggregate row."""
+        """Add one request outcome to aggregate and session rows."""
         day = usage_day or time.strftime("%Y-%m-%d", time.gmtime())
         group_name = group or provider
         now = time.time()
+        values = (
+            day,
+            group_name,
+            str(provider),
+            str(model),
+            int(bool(success)),
+            int(not success),
+            int(capacity_rejected),
+            max(0, int(prompt_tokens)),
+            max(0, int(completion_tokens)),
+            now,
+        )
         with self._connection() as connection:
             current = "provider_usage_daily." if getattr(connection, "is_postgres", False) else ""
             connection.execute(
@@ -467,7 +511,7 @@ class ProviderUsageDB:
                     completion_tokens, updated_at
                 ) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(usage_day, group_name, provider, model) DO UPDATE SET
-                    requests = {current}requests + 1,
+                    requests = {current}requests + excluded.requests,
                     successes = {current}successes + excluded.successes,
                     failures = {current}failures + excluded.failures,
                     capacity_rejections = {current}capacity_rejections + excluded.capacity_rejections,
@@ -475,19 +519,49 @@ class ProviderUsageDB:
                     completion_tokens = {current}completion_tokens + excluded.completion_tokens,
                     updated_at = excluded.updated_at
                 """,
-                (
-                    day,
-                    group_name,
-                    str(provider),
-                    str(model),
-                    int(bool(success)),
-                    int(not success),
-                    int(capacity_rejected),
-                    max(0, int(prompt_tokens)),
-                    max(0, int(completion_tokens)),
-                    now,
-                ),
+                values,
             )
+            if session_id:
+                session_fingerprint = session_fingerprint_for(session_id)
+                caller = str(caller_fingerprint or "")[:128]
+                session_current = (
+                    "provider_usage_sessions." if getattr(connection, "is_postgres", False) else ""
+                )
+                connection.execute(
+                    f"""
+                    INSERT INTO provider_usage_sessions (
+                        usage_day, session_fingerprint, caller_fingerprint,
+                        group_name, provider, model, requests, successes,
+                        failures, capacity_rejections, prompt_tokens,
+                        completion_tokens, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(
+                        usage_day, session_fingerprint, caller_fingerprint,
+                        group_name, provider, model
+                    ) DO UPDATE SET
+                        requests = {session_current}requests + excluded.requests,
+                        successes = {session_current}successes + excluded.successes,
+                        failures = {session_current}failures + excluded.failures,
+                        capacity_rejections = {session_current}capacity_rejections + excluded.capacity_rejections,
+                        prompt_tokens = {session_current}prompt_tokens + excluded.prompt_tokens,
+                        completion_tokens = {session_current}completion_tokens + excluded.completion_tokens,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        day,
+                        session_fingerprint,
+                        caller,
+                        group_name,
+                        str(provider),
+                        str(model),
+                        int(bool(success)),
+                        int(not success),
+                        int(capacity_rejected),
+                        max(0, int(prompt_tokens)),
+                        max(0, int(completion_tokens)),
+                        now,
+                    ),
+                )
             connection.commit()
 
     def status(self) -> dict[str, Any]:
@@ -528,13 +602,48 @@ class ProviderUsageDB:
             )
         }
         return {"usage_day": day, "groups": groups, "totals": totals}
-    def window_spend_rows(self) -> list[tuple[str, str, str, int, int]]:
-        """Return token rows needed for provider budget-window calculations.
 
-        The value router uses the existing daily ledger rather than creating
-        a second spend store. Rows are bounded to the retention horizon by
-        the caller, and this method returns no request content or credentials.
-        """
+    def session_status(self, *, limit: int = 100) -> dict[str, Any]:
+        """Return today's provider usage grouped by hashed client session."""
+        day = time.strftime("%Y-%m-%d", time.gmtime())
+        limit = max(1, min(int(limit), 1_000))
+        with self._connection() as connection:
+            rows = connection.execute(
+                """
+                SELECT session_fingerprint, caller_fingerprint, provider, model,
+                       SUM(requests), SUM(successes), SUM(failures),
+                       SUM(capacity_rejections), SUM(prompt_tokens),
+                       SUM(completion_tokens)
+                FROM provider_usage_sessions
+                WHERE usage_day = ?
+                GROUP BY session_fingerprint, caller_fingerprint, provider, model
+                ORDER BY SUM(prompt_tokens) + SUM(completion_tokens) DESC,
+                         SUM(requests) DESC
+                LIMIT ?
+                """,
+                (day, limit),
+            ).fetchall()
+        return {
+            "usage_day": day,
+            "rows": [
+                {
+                    "session_fingerprint": str(row[0]),
+                    "caller_fingerprint": str(row[1]) or None,
+                    "provider": str(row[2]),
+                    "model": str(row[3]),
+                    "requests": int(row[4] or 0),
+                    "successes": int(row[5] or 0),
+                    "failures": int(row[6] or 0),
+                    "capacity_rejections": int(row[7] or 0),
+                    "prompt_tokens": int(row[8] or 0),
+                    "completion_tokens": int(row[9] or 0),
+                }
+                for row in rows
+            ],
+        }
+
+    def window_spend_rows(self) -> list[tuple[str, str, str, int, int]]:
+        """Return token rows needed for provider budget-window calculations."""
         with self._connection() as connection:
             rows = connection.execute(
                 """
@@ -555,8 +664,16 @@ class ProviderUsageDB:
         ]
 
 
+def session_fingerprint_for(session_id: str) -> str:
+    """Return the stable non-secret identifier persisted for a client session."""
+    return hashlib.sha256(str(session_id).encode("utf-8")).hexdigest()
+
+
+
 
 __all__ = [
+    "caller_fingerprint_for",
+    "session_fingerprint_for",
     "CapacityController",
     "CapacityLease",
     "CLI_CAPACITY_GROUP",

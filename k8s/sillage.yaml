@@ -512,6 +512,16 @@ spec:
                 secretKeyRef:
                   name: sillage-gateway-key
                   key: TUSKER_GATEWAY_API_KEY
+            # Read-only diagnostics credential for the scheduled review agent.
+            # A separate managed identity holding only the diagnostics:read
+            # scope, so the agent can query the audit chain without inheriting
+            # the chat key's inference scopes. It cannot reach /admin/keys,
+            # the config snapshot, or any other admin route.
+            - name: TUSKER_GATEWAY_DIAGNOSTICS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: sillage-gateway-diagnostics-key
+                  key: TUSKER_GATEWAY_DIAGNOSTICS_KEY
             # Hindsight bridge settings. The bridge reads the same gateway
             # credential as the OpenCode provider entry; the gateway enforces
             # the caller's scopes and bank allowlist on every call. The URL is

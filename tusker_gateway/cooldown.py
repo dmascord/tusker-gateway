@@ -462,22 +462,25 @@ _RESET_SECONDS_FIELD_RE = re.compile(
 
 _COMPOUND_DURATION_RE = re.compile(
     r"\b("
-    r"\d+(?:\.\d+)?ms"
-    r"|\d+(?:\.\d+)?h(?:\d+(?:\.\d+)?m)?(?:\d+(?:\.\d+)?s(?:\d+ms)?)?"
-    r"|\d+(?:\.\d+)?m(?:\d+(?:\.\d+)?s(?:\d+ms)?)?"
-    r"|\d+(?:\.\d+)?s(?:\d+ms)?"
+    r"\d+(?:\.\d+)?d(?:\s*\d+(?:\.\d+)?h)?(?:\s*\d+(?:\.\d+)?m)?"
+    r"(?:\s*\d+(?:\.\d+)?s(?:\s*\d+ms)?)?"
+    r"|\d+(?:\.\d+)?ms"
+    r"|\d+(?:\.\d+)?h(?:\s*\d+(?:\.\d+)?m)?(?:\s*\d+(?:\.\d+)?s(?:\s*\d+ms)?)?"
+    r"|\d+(?:\.\d+)?m(?:\s*\d+(?:\.\d+)?s(?:\s*\d+ms)?)?"
+    r"|\d+(?:\.\d+)?s(?:\s*\d+ms)?"
     r")\b",
     re.IGNORECASE,
 )
-_DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)(h|ms|m|s)", re.IGNORECASE)
+_DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)(d|h|ms|m|s)", re.IGNORECASE)
 
 
 def _compound_duration_seconds(text: str) -> float | None:
-    """Convert a compound duration like ``15h45m48.711411753s`` to seconds.
+    """Convert a compound duration like ``15d8h45m48.7s`` to seconds.
 
     Providers emit Go/ISO-style durations in quota-exhaustion bodies:
     ``26s`` (per-minute quota), ``2m5s``, ``15h45m48.7s`` (per-day quota),
-    ``250ms``. Returns ``None`` when no duration component parses.
+    ``15d8h`` (monthly quota), and ``250ms``. Returns ``None`` when no
+    duration component parses.
     """
     total = 0.0
     matched = False
@@ -487,7 +490,9 @@ def _compound_duration_seconds(text: str) -> float | None:
         except ValueError:
             return None
         matched = True
-        if unit.lower() == "h":
+        if unit.lower() == "d":
+            total += amount * 86400.0
+        elif unit.lower() == "h":
             total += amount * 3600.0
         elif unit.lower() == "m":
             total += amount * 60.0
@@ -691,13 +696,17 @@ def _seconds_until_absolute_reset(body: str, *, now: float | None = None) -> flo
 
 
 # Upstream rejections that describe the request rather than provider health:
-# unknown or unavailable model, oversized input, malformed body, unsupported
-# parameter. Media handlers apply this before recording a failure, because one
-# bad model name previously cooled every embedding and rerank backend and the
-# provider-wide window then made the whole surface answer 503 for an hour.
-# The chat path keeps the existing permanent-error policy; it validates models
-# against the catalog before dispatch.
-REQUEST_LEVEL_STATUSES = frozenset({400, 404, 405, 409, 413, 414, 415, 422})
+# malformed body, unsupported parameter, oversized input. Media handlers apply
+# this before recording a failure, because one bad model name previously
+# cooled every embedding and rerank backend and the provider-wide window then
+# made the whole surface answer 503 for an hour.
+#
+# 404 is deliberately absent: an upstream 404 on a model endpoint means the
+# model is retired or delisted, and the route must still be pruned by
+# ``mark_permanently_failed`` on every path. (Chat resolves unknown models
+# catalog-side before dispatch, so a 404 here is always evidence about the
+# route.)
+REQUEST_LEVEL_STATUSES = frozenset({400, 405, 409, 413, 414, 415, 422})
 
 
 def is_request_level_error(exc: Any) -> bool:

@@ -30,6 +30,7 @@ from tusker_gateway.errors import (
     GatewayError,
     ProviderCapacityError,
     ProviderError,
+    ProviderRequestError,
     RateLimitError,
 )
 from tusker_gateway.provider_usage import (
@@ -48,6 +49,13 @@ from tusker_gateway.gemini_thought import default_cache as _gemini_cache
 from tusker_gateway.tool_formats import tool_names
 
 logger = logging.getLogger(__name__)
+
+# Upstream statuses that describe a bad *request* rather than an unhealthy
+# provider, for the chat path. 404 is deliberately absent: a 404 from a model
+# endpoint means the model is gone, and the route must still be pruned by
+# ``_mark_permanently_failed``. The media handlers use the broader
+# ``cooldown.REQUEST_LEVEL_STATUSES``, which does include 404.
+_CHAT_REQUEST_LEVEL_STATUSES = frozenset({400, 402, 413, 414, 415, 422})
 
 _SENSITIVE_ERROR_VALUE_RE = re.compile(
     r"(?i)(\b(?:authorization|api[_ -]?key|access[_ -]?token|refresh[_ -]?token|token)\b\s*[:=]\s*)([\"']?)[^\s,\"'}]+",
@@ -2250,11 +2258,15 @@ class PassthroughClient:
         http_client: aiohttp.ClientSession,
         catalog_registry: Any | None = None,
         credential_rotators: dict[str, CodexTokenRotator] | None = None,
+        conversation_id: str | None = None,
+        caller_fingerprint: str | None = None,
     ):
         self._config = config
         self._quality = quality_db
         self._http = http_client
         self._catalog_registry = catalog_registry
+        self._conversation_id = conversation_id
+        self._caller_fingerprint = caller_fingerprint
         self._usage = ProviderUsageDB(
             default_provider_usage_db_path(config.get("quality_db_path", "data/quality.db"))
         )
@@ -2368,6 +2380,8 @@ class PassthroughClient:
         capacity_rejected: bool = False,
         result: dict[str, Any] | None = None,
         group: str | None = None,
+        conversation_id: str | None = None,
+        caller_fingerprint: str | None = None,
     ) -> None:
         """Persist bounded provider usage counters; never affect a request."""
         try:
@@ -2385,6 +2399,8 @@ class PassthroughClient:
                 capacity_rejected=capacity_rejected,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
+                session_id=conversation_id or self._conversation_id,
+                caller_fingerprint=caller_fingerprint or self._caller_fingerprint,
             )
         except Exception:
             logger.debug(
@@ -2535,6 +2551,7 @@ class PassthroughClient:
         extra_headers: dict[str, str] | None = None,
         extra_body: dict[str, Any] | None = None,
         conversation_id: str | None = None,
+        caller_fingerprint: str | None = None,
         upstream_gateway: str | None = None,
         rtk_compress: bool = True,
         metrics_registry: Any | None = None,
@@ -3378,6 +3395,11 @@ class PassthroughClient:
                     rotator.cooldown_credential(
                         used_fp, seconds, label=used_label, identity=identity
                     )
+                    self._record_usage(
+                        provider,
+                        model,
+                        success=False,
+                    )
                     last_exc = exc
                     logger.warning(
                         "codex quota 429 provider=%s model=%s credential=%s "
@@ -3482,6 +3504,12 @@ class PassthroughClient:
             )
             latency_ms = (time.monotonic() - start) * 1000
             await self._record_quality(provider, model, True, latency_ms)
+            self._record_usage(
+                provider,
+                model,
+                success=True,
+                result=result,
+            )
             return result
         # All attempts exhausted (every credential returned quota 429).
         if last_exc is not None:
@@ -3697,6 +3725,25 @@ class PassthroughClient:
             exc = ProviderError("Provider authentication failed", code="auth_error")
         elif resp.status == 403:
             exc = ProviderError("Provider access forbidden", code="forbidden")
+        elif resp.status in _CHAT_REQUEST_LEVEL_STATUSES:
+            # 4xx responses from the upstream are request-level failures,
+            # not provider health failures: the upstream rejected *this
+            # request*, not the provider itself. Report them to the client
+            # as a client error instead of quarantining the model pool.
+            #
+            # Quota-shaped bodies ("quota exceeded", "monthly limit", etc.)
+            # describe account-level limits, not bad requests. Keep those as
+            # provider errors so they keep the long provider cooldown.
+            #
+            # ``body`` is text here (it comes from ``resp.text()``), so the
+            # hint match is a plain substring test.
+            body_text = (body or "").lower()
+            if any(hint in body_text for hint in _QUOTA_HINTS):
+                exc = ProviderError(f"Provider returned {resp.status}: {body[:200]}")
+            else:
+                exc = ProviderRequestError(
+                    f"Provider returned {resp.status}: {body[:200]}"
+                )
         elif resp.status >= 500:
             exc = ProviderError(
                 f"Provider returned {resp.status}: {body[:200]}", code="provider_error"

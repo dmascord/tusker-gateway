@@ -62,6 +62,121 @@ So the bridge speaks MCP on stdio (what OpenCode expects) and REST on the
 gateway (what is actually authenticated). The gateway URL is the in-cluster
 service, so memory traffic never leaves the cluster.
 
+## Forgejo (git.tusker.net.au)
+
+Projects live in the `tusker` Forgejo org on `git.tusker.net.au`. The pod can
+reach it directly (same network path as the gateway).
+
+Authentication is a Forgejo access token named `sillage-agents` (scopes
+`write:repository`, `read:user` — nothing else), stored through Sillage's own
+git-credential store (`PUT /api/git-credentials`). Clones through the UI and
+agent fetches/pushes resolve it per-operation through
+`sillage-git-credential.mjs`, which decrypts the row at call time; the token
+is never in a clone URL, git config, or the environment.
+
+Verified 2026-11-30: `PUT /api/git-credentials` → 204; clone of
+`tusker/fakeams` through `/api/projects/clone` → project created at
+`/home/node/workspace/fakeams` with the credential helper injected into
+`.git/config`; authenticated `git fetch` → exit 0; helper returns the
+`sillage-agents` token; agent turn against the cloned repo works.
+
+Rotating: generate a new token in Forgejo with the same two scopes and
+`PUT /api/git-credentials` again — Sillage replaces the row idempotently and
+the next git call uses it. The old token can then be deleted in Forgejo.
+
+## Autonomous review of the gateway repo
+
+The `tusker/tusker-ai-gateway` Forgejo repo is a mirror of
+`dmascord/tusker-gateway` (GitHub), created so the agent has a clone it can
+read and push through the same `sillage-agents` credential as every other
+project. It is a Sillage project at `/home/node/workspace/tusker-ai-gateway`.
+
+`daily gateway review` is a scheduled task (cron `17 3 * * *`, 30-minute cap,
+overlap `skip`) that runs a read-only review of that project with OpenCode:
+
+| Setting | Value | Why |
+|---|---|---|
+| `permissions.edit` | `deny` | the agent cannot modify the repository |
+| `permissions.bash` | `allow` | it needs `git log`, `pytest`, `ruff` to analyse |
+| `permissions.webfetch` | `""` (off) | no outbound browsing |
+| `primaryAgent` | `plan` | the OpenCode read-only agent |
+| `decisionsEnabled` | `false` | no human-in-the-loop prompts |
+
+Every run posts its findings as a Sillage conversation, so the output is
+readable from the web UI or your phone.
+
+Verified 2026-11-30 with a manual run: 87 tool calls over ~10 minutes, and
+the repository was untouched afterwards — `git status` clean, `HEAD` unchanged
+at `c143566`, nothing committed, nothing pushed. The run audited the
+destructive-delete guard against dot-segment and percent-encoded bypasses
+(all refused: 409 for the normalised path, 403 for a different bank) and
+re-checked the open `TODO.md` items.
+
+### Diagnosing the live gateway from the agent
+
+The agent can see what the gateway recorded without any Kubernetes RBAC.
+`GET /admin/audit/events` reads the integrity-chained audit log
+(`audit_events` in the shared state database) and returns the newest events
+first, filtered by `event_type`, `since_seconds`, `status_min` and `limit`.
+
+Each `gateway.request` event carries the fields an operator needs to triage:
+`status`, `pool`, `provider`, `model`, `duration_ms`, `outcome`,
+`candidate_attempts`, `request_id` and `protocol_family`. In production the
+chain records roughly 7,400 request events per day.
+
+The endpoint is gated on a dedicated `diagnostics:read` scope, **not**
+`admin:read`. A key holding only `diagnostics:read` reaches
+`/admin/audit/events` and is refused on every other admin route — including
+`/admin/keys` and the config snapshot — so an unattended agent cannot read
+credentials or change configuration. `admin:read` still works on the route.
+
+Requesting the endpoint with `status_min=400` filters to failures. The filter
+is applied after JSON decoding (the payload is stored as text on both SQLite
+and PostgreSQL), so the query looks back further than the caller's `limit`
+before dropping non-matching rows — otherwise newer successes would hide
+older failures behind a small result limit.
+
+The Sillage pod has no `curl`, `jq`, `psql` or `python3` — only `node`. The
+schedule prompt therefore uses `node -e` with `fetch` for every HTTP call,
+and says so explicitly so the agent does not waste turns on missing
+binaries.
+
+### Granting the scope
+
+The identity profile lives in the `TUSKER_IDENTITIES_JSON` key of the
+`hermes/tusker-env-vault` Secret, alongside the existing
+`tusker-gateway-admin` profile. The agent's key is the `sillage-gateway-key`
+Secret. To grant the agent the diagnostics scope, add a profile keyed by the
+SHA-256 fingerprint of the agent's key:
+
+```json
+{
+  "3923ccd139ee96773e0af794603506b7f95976e072a068d4cc393144370c8ce3": {
+    "principal": "sillage-agent",
+    "tenant": "operations",
+    "scopes": ["diagnostics:read"]
+  }
+}
+```
+
+The fingerprint is `sha256(TUSKER_GATEWAY_API_KEY)`; it is a public
+identifier, not a secret. `scopes` must stay `["diagnostics:read"]` — adding
+`admin:read` would also expose `/admin/keys` and the config snapshot.
+
+This Secret is covered by the repository's destructive-action policy, so
+changing it needs operator approval. The alternative is a dedicated
+`/admin/audit/events` bearer key in `API_KEYS` with its own profile, which
+keeps the agent's credential separate from the admin key entirely.
+
+Two findings from that run worth acting on:
+
+- The pod image has **no Python** (it is a Node base), so the agent
+  bootstrapped a static `uv` toolchain into `/tmp/opencode` to run pytest.
+  That work is ephemeral; a durable toolchain would need a base image change.
+- The guard's correctness partly rests on aiohttp normalising `..` in the
+  request path before routing. That is a dependency worth stating in the
+  guard's comment.
+
 Tools exposed: `hindsight_recall`, `hindsight_reflect`, `hindsight_retain`,
 `hindsight_list`.
 

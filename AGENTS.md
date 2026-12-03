@@ -45,6 +45,8 @@ Read in order when picking up the repo:
 | `docs/incidents/2026-11-30-shared-code-bank-wipe.md` | The unguarded memory DELETE route cleared the whole `shared-code` bank; recovery from a Longhorn backup and the confirmation guard added to the gateway. |
 | `docs/local-cli-context-notes.md` | What OMP and OpenCode already do for context/token efficiency, and the local config gaps the gateway cannot fill. |
 | `docs/incidents/2026-11-30-kilo-cli-retirement.md` | The kilo CLI worker retired: no adapter registration, zero traffic in 18h; kilo routes stay on the kilo HTTP provider. |
+| `docs/incidents/2026-11-30-worker-body-limit.md` | CLI workers rejected the gateway's large turns as `invalid json`: aiohttp's 1 MiB default body limit, plus a blanket parse handler that mislabelled oversized bodies. |
+| `docs/incidents/2026-11-30-redaction-tool-argument-corruption.md` | Secret redaction corrupted replayed tool-call arguments by substituting a `u@` alias after a JSON escape; failover burned every code-pool candidate. |
 | `docs/resilience-performance-assessment.md` | Measured resilience/performance gaps: Postgres backup and retention, unscheduled prunes, safe gateway HA, and what is already fixed. Includes the live verification of the resilience release. |
 | `docs/audit-database.md` | PostgreSQL-backed integrity-chained audit log: schema, locking, retention, migration and verification. |
 | `docs/nfs-retirement.md` | RWX/NFS volume retired: pod-local emptyDir, historical audit archive, verification. |

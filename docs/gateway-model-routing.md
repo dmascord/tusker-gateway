@@ -200,6 +200,44 @@ default).
 - `gpt-5.4-mini` (kept in privacy)
 - All `:free` OpenRouter slugs (e.g. `openai/gpt-oss-20b:free`)
 
+`gpt-6-astra` is deliberately in the heavyweight override set. The premium
+pool opts into the authenticated `openai-codex` catalog, so Astra is adopted
+there automatically when the live Codex catalog advertises it. It remains
+excluded from the cheap `code` and privacy pools; its `privacy_zdr=passed`
+record is gateway qualification evidence for the route, not a general claim
+about the provider's policy.
+
+### `gpt-6-luna` is a static route, not an auto-catalog entry
+
+The Codex catalog does **not** publish `gpt-6-luna`. A live capture of
+`chatgpt.com/backend-api/codex/models` (2026-12-02) lists six models —
+`gpt-5.6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-6-astra`, `gpt-reserve`
+and `codex-auto-review` — and `gpt-6-luna` is absent from all of them.
+
+The backend nevertheless serves it. A direct Codex response request with the
+`gpt-6-luna` slug returns HTTP 200 and the response reports
+`model: gpt-6-luna`, while a deliberately bogus slug is rejected with
+`model_not_found`. Auto-catalog can only adopt what the catalog publishes,
+so the route is configured statically in `TUSKER_POOL_CODE` and
+`TUSKER_POOL_PRIVACY`.
+
+Pricing (models.dev) puts `gpt-6-luna` at $0.10/$0.50 per M against
+`gpt-5.6-luna` at $0.20/$1.20 and `gpt-6-astra` at $10/$50, so it is
+classified as a cheap-tier slug and stays out of the heavyweight override
+set. In the privacy pool it carries weight `0.05`, which reduces its
+selection probability when it ties with other candidates in the top quality
+tier; quality ranking, cooldowns, capability gates and session stickiness
+still decide whether it is selected.
+
+**Measured context window.** A Codex response request with that slug
+completes at 916,372 input tokens and fails with
+`context_length_exceeded` at ~920k; `gpt-5.6-luna` has the same boundary.
+Both are recorded in `learned_context_windows` as 922,000 (the published
+input limit). The Codex catalog's `context_window` field (272,000) is a
+session default, not the ceiling, and `max_context_window` (872,000) does
+not describe either slug's observed limit — the route accepts more than
+both.
+
 To override per-entry (force a normally-light model to be heavy or vice versa),
 add `"heavyweight": true|false` to the entry in `TUSKER_POOL_*`:
 

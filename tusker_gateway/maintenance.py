@@ -1080,3 +1080,65 @@ async def retention_maintenance_loop(stop_event: asyncio.Event) -> None:
                 type(exc).__name__,
             )
         next_due_at = time.monotonic() + interval_secs
+
+
+async def cooldown_rehydration_loop(stop_event: asyncio.Event) -> None:
+    """Periodically re-hydrate persistent cooldowns into the live tracker.
+
+    The tracker is process-local. ``PersistentCooldownStore.record`` writes
+    every cooldown to the shared store, but startup hydration is the only
+    consumer, so with more than one replica a long quota window recorded by
+    one pod goes unenforced on the other until a restart. On 2026-11-30 the
+    same ``opencode-go`` models were dispatched upstream at 11:23Z and again
+    at 13:05Z despite a 15-day monthly-quota cooldown.
+
+    The merge only ever widens a window
+    (``max(existing_until, stored_until)``), never shortens one, so a pod
+    that already honoured a longer window keeps it.
+    """
+    from pathlib import Path
+
+    from tusker_gateway.config import load_config
+    from tusker_gateway.cooldown import global_tracker
+    from tusker_gateway.persistent_cooldown import PersistentCooldownStore
+
+    interval_secs = _env_float("TUSKER_COOLDOWN_REHYDRATE_INTERVAL_SECS", 90.0, minimum=10.0)
+    initial_delay_secs = _env_float(
+        "TUSKER_COOLDOWN_REHYDRATE_INITIAL_DELAY_SECS", 30.0, minimum=0.0
+    )
+    logger.info(
+        "cooldown rehydration started interval=%.0fs initial_delay=%.0fs",
+        interval_secs,
+        initial_delay_secs,
+    )
+    next_due_at = time.monotonic() + initial_delay_secs
+    while not stop_event.is_set():
+        delay = max(0.0, next_due_at - time.monotonic())
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=delay)
+            break
+        except asyncio.TimeoutError:
+            pass
+        except asyncio.CancelledError:
+            raise
+
+        def _merge() -> int:
+            config = load_config()
+            db_dir = Path(config.get("quality_db_path", "data/quality.db")).parent
+            store = PersistentCooldownStore(db_path=db_dir / "cooldowns.db")
+            return store.rehydrate(global_tracker())
+
+        try:
+            merged = await asyncio.to_thread(_merge)
+            if merged:
+                logger.info("cooldown rehydration merged %d windows", merged)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            # A merge failure must never take the loop down: the next tick
+            # retries and the in-memory tracker keeps whatever it has.
+            logger.warning(
+                "cooldown rehydration failed error_class=%s",
+                type(exc).__name__,
+            )
+        next_due_at = time.monotonic() + interval_secs

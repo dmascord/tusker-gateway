@@ -170,6 +170,32 @@ class ProviderError(GatewayError):
     error_type = "provider_error"
 
 
+class ProviderRequestError(ProviderError):
+    """The upstream rejected this request, not the provider's health.
+
+    Request-level 4xx responses (bad tool arguments, unsupported parameters)
+    are the caller's problem. Relay the verdict as a 400 with a
+    gateway-authored code instead of a 502 provider_error, which would both
+    mislead the client and charge the candidate as a provider failure.
+    ``upstream_status``/``upstream_body`` stay attached so cooldown and
+    quarantine logic can classify the error via ``is_request_level_error``.
+    """
+
+    status = 400
+    error_type = "provider_request_error"
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "provider_request_error",
+        upstream_status: int = 400,
+    ):
+        super().__init__(message, code=code)
+        self.upstream_status = upstream_status
+        self.upstream_body = message
+
+
 class ProviderFailoverError(ProviderError):
     """Every eligible pool candidate failed during one request.
 

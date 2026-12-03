@@ -48,6 +48,7 @@ from tusker_gateway.errors import (
     ProviderCapacityError,
     ProviderEmptyStreamError,
     ProviderError,
+    ProviderRequestError,
     ProviderFailoverError,
     ProviderRouteDisabledError,
     ProviderStreamClosedError,
@@ -5639,6 +5640,7 @@ async def _call_with_pool_fallback(
                         request_id=request_id,
                     ),
                     conversation_id=conversation_id,
+                    caller_fingerprint=request.get("_caller_fingerprint"),
                     metrics_registry=metrics_registry,
                     request_id=request_id,
                     pool=pool_name,
@@ -5748,12 +5750,19 @@ async def _call_with_pool_fallback(
             # generic operation_not_permitted error.
             raise
         except Exception as exc:
-            _quarantine_tool_response_failure(config, provider, model, exc)
-            _quarantine_stream_loop(config, provider, model, exc)
+            # Only errors the gateway deliberately mapped to a client status
+            # (``ProviderRequestError``) skip provider-health accounting. A
+            # bare 404 stays a ProviderError on purpose: it means the model is
+            # gone and the route must still be pruned by
+            # ``_mark_permanently_failed``.
+            request_level = isinstance(exc, ProviderRequestError)
+            if not request_level:
+                _quarantine_tool_response_failure(config, provider, model, exc)
+                _quarantine_stream_loop(config, provider, model, exc)
             if breaker is not None:
-                if getattr(exc, "upstream_status", None) == 413:
-                    # Request-level: learn the ceiling, skip the cooldown.
-                    if payload_bytes > 0:
+                if request_level:
+                    # Request-level: learn the payload ceiling, skip cooldown.
+                    if getattr(exc, "upstream_status", None) == 413 and payload_bytes > 0:
                         await asyncio.to_thread(
                             breaker.record_rejected_payload,
                             provider, model, payload_bytes,
@@ -5765,7 +5774,8 @@ async def _call_with_pool_fallback(
                         model,
                         cooldown_secs=_cooldown_for_exc(exc),
                     )
-            _mark_permanently_failed(exc, provider, model)
+            if not request_level:
+                _mark_permanently_failed(exc, provider, model)
             if request is not None:
                 set_access_log_context(
                     request,
@@ -6146,6 +6156,7 @@ async def _call_with_pool_fallback(
                         request_id=request_id,
                     ),
                     conversation_id=conversation_id,
+                    caller_fingerprint=request.get("_caller_fingerprint"),
                     metrics_registry=metrics_registry,
                     request_id=request_id,
                     pool=pool_name,
@@ -6333,19 +6344,25 @@ async def _call_with_pool_fallback(
             )
             continue
         except Exception as exc:
-            _quarantine_tool_response_failure(config, provider, model, exc)
-            _quarantine_stream_loop(config, provider, model, exc)
+            # A request-level rejection (the gateway mapped the upstream 4xx
+            # to ProviderRequestError) says nothing about provider health, so
+            # it must not cool the route, quarantine it, or mark it
+            # permanently failed. A bare 404 is not request-level: it means
+            # the model is retired and the route must still be pruned.
+            request_level = isinstance(exc, ProviderRequestError)
+            if not request_level:
+                _quarantine_tool_response_failure(config, provider, model, exc)
+                _quarantine_stream_loop(config, provider, model, exc)
             if breaker is not None:
                 # Read the count *before* recording so the first repeats sit
                 # at the start of the escalation ladder, not already past it.
                 prior_failures = await asyncio.to_thread(
                     breaker.consecutive_failures, provider, model
                 )
-                if getattr(exc, "upstream_status", None) == 413:
-                    # 413 is request-level: the body was too big for this
-                    # route. Learn the ceiling and skip the cooldown so the
-                    # next request can try a route that fits.
-                    if payload_bytes > 0:
+                if request_level:
+                    # Request-level: learn the payload ceiling, skip the
+                    # cooldown so the next request can try a route that fits.
+                    if getattr(exc, "upstream_status", None) == 413 and payload_bytes > 0:
                         await asyncio.to_thread(
                             breaker.record_rejected_payload,
                             provider, model, payload_bytes,
@@ -6359,7 +6376,8 @@ async def _call_with_pool_fallback(
                             exc, consecutive_failures=prior_failures
                         ),
                     )
-            _mark_permanently_failed(exc, provider, model)
+            if not request_level:
+                _mark_permanently_failed(exc, provider, model)
             last_error = exc
             _record_failure(exc)
             excluded.add(selected)
@@ -7842,6 +7860,8 @@ async def chat_completions_handler(request: web.Request) -> web.Response | web.S
                 request.app["http_session"],
                 catalog_registry=request.app.get("catalog_registry"),
                 credential_rotators=request.app.get("credential_rotators"),
+                conversation_id=request.get("_conversation_id"),
+                caller_fingerprint=request.get("_caller_fingerprint"),
             )
             tools = body.get("tools") if isinstance(body.get("tools"), list) else None
             if os.environ.get("TUSKER_TOOL_DIAGNOSTICS", "0").strip().lower() in {
@@ -7935,6 +7955,13 @@ async def chat_completions_handler(request: web.Request) -> web.Response | web.S
             conversation_id = _request_conversation_id(request, body, api_key)
             from tusker_gateway.native_question import set_conversation_context
             set_conversation_context(conversation_id)
+            from tusker_gateway.provider_usage import caller_fingerprint_for, session_fingerprint_for
+            request["_conversation_id"] = conversation_id
+            request["_caller_fingerprint"] = caller_fingerprint_for(api_key)
+            set_access_log_context(
+                request,
+                session_fingerprint=session_fingerprint_for(conversation_id),
+            )
             set_access_log_context(request, pool=pool_name)
 
             # Model id clients must see: the requested virtual alias for
@@ -7962,6 +7989,16 @@ async def chat_completions_handler(request: web.Request) -> web.Response | web.S
                     status = "ratelimit_blocked"
                     if metrics is not None:
                         metrics.budget_blocks.inc({"kind": "ratelimit_blocked"})
+                    # Attribute the rejection in the audit chain. The cooldown
+                    # gate records its own reason, but a pre-dispatch
+                    # rejection carried no failure_class or error_detail, so
+                    # an operator could not tell rate limiting from budget
+                    # enforcement from any other pre-dispatch guard.
+                    set_access_log_context(
+                        request,
+                        failure_class="ratelimit_blocked",
+                        error_detail=rl.reason or "rate limit exceeded",
+                    )
                     _emit(status)
                     headers = {
                         "Retry-After": str(int(rl.retry_after) + 1),
@@ -7999,6 +8036,13 @@ async def chat_completions_handler(request: web.Request) -> web.Response | web.S
                     status = "budget_blocked"
                     if metrics is not None:
                         metrics.budget_blocks.inc({"kind": decision.cap_name or "unknown"})
+                    # Attribute the rejection in the audit chain, mirroring the
+                    # rate-limit branch above and the cooldown gate.
+                    set_access_log_context(
+                        request,
+                        failure_class="budget_blocked",
+                        error_detail=decision.reason or "budget exceeded",
+                    )
                     _emit(status)
                     headers = {"X-Tusker-Budget-Reason": decision.reason or "budget exceeded"}
                     return web.json_response(
@@ -9039,14 +9083,6 @@ async def _responses_handler_impl(request: web.Request) -> web.Response | web.St
         pool_name = _pool_name(chat_body) or "passthrough"
         budget_pool = pool_name
         budget_units = _estimated_tokens(chat_body["messages"])
-        set_access_log_context(request, pool=pool_name)
-        client = PassthroughClient(
-            config,
-            request.app.get("quality_db") or QualityDB(config["quality_db_path"]),
-            request.app["http_session"],
-            catalog_registry=request.app.get("catalog_registry"),
-            credential_rotators=request.app.get("credential_rotators"),
-        )
         conversation_id = _request_conversation_id(
             request,
             {**body, "messages": messages},
@@ -9054,6 +9090,24 @@ async def _responses_handler_impl(request: web.Request) -> web.Response | web.St
         )
         from tusker_gateway.native_question import set_conversation_context
         set_conversation_context(conversation_id)
+        from tusker_gateway.provider_usage import caller_fingerprint_for, session_fingerprint_for
+        caller_fingerprint = caller_fingerprint_for(_resolve_api_key(request))
+        request["_conversation_id"] = conversation_id
+        request["_caller_fingerprint"] = caller_fingerprint
+        set_access_log_context(
+            request,
+            pool=pool_name,
+            session_fingerprint=session_fingerprint_for(conversation_id),
+        )
+        client = PassthroughClient(
+            config,
+            request.app.get("quality_db") or QualityDB(config["quality_db_path"]),
+            request.app["http_session"],
+            catalog_registry=request.app.get("catalog_registry"),
+            credential_rotators=request.app.get("credential_rotators"),
+            conversation_id=conversation_id,
+            caller_fingerprint=caller_fingerprint,
+        )
         cache: ResponseCache | None = request.app.get("cache")
         sem_cache = request.app.get("semantic_cache")
         breaker: CircuitBreaker | None = request.app.get("breaker")
@@ -9430,6 +9484,13 @@ async def _media_preflight(
                 headers={"Retry-After": "2"},
             )
         if not decision.allowed:
+            # Attribute the rejection in the audit chain, mirroring the chat
+            # path: a pre-dispatch 429 must say why it was refused.
+            set_access_log_context(
+                request,
+                failure_class="ratelimit_blocked",
+                error_detail=decision.reason or "rate limit exceeded",
+            )
             return web.json_response(
                 openai_error(
                     decision.reason or "rate limit exceeded",
@@ -9458,6 +9519,13 @@ async def _media_preflight(
                 headers={"Retry-After": "2"},
             )
         if not decision.allowed:
+            # Attribute the rejection in the audit chain, mirroring the chat
+            # path: a pre-dispatch 429 must say why it was refused.
+            set_access_log_context(
+                request,
+                failure_class="budget_blocked",
+                error_detail=decision.reason or "budget exceeded",
+            )
             return web.json_response(
                 openai_error(
                     decision.reason or "budget exceeded",
@@ -9600,6 +9668,11 @@ async def images_handler(request: web.Request) -> web.Response:
 
     except GatewayError as exc:
         logger.warning("Image generation request failed: %s", exc)
+        set_access_log_context(
+            request,
+            failure_class=exc.code or "provider_error",
+            error_detail=exc.message,
+        )
         return web.json_response(
             openai_error(exc.message, code=exc.code, error_type=exc.error_type),
             status=_media_error_status(exc),
@@ -9657,6 +9730,11 @@ async def tts_handler(request: web.Request) -> web.Response:
         return web.Response(body=audio_bytes, content_type=content_type)
     except GatewayError as exc:
         logger.warning("TTS request failed: %s", exc)
+        set_access_log_context(
+            request,
+            failure_class=exc.code or "provider_error",
+            error_detail=exc.message,
+        )
         return web.json_response(
             openai_error(exc.message, code=exc.code, error_type=exc.error_type),
             status=_media_error_status(exc),
@@ -9739,6 +9817,11 @@ async def transcription_handler(request: web.Request) -> web.Response:
         return web.json_response(result)
     except GatewayError as exc:
         logger.warning("transcription request failed: %s", exc)
+        set_access_log_context(
+            request,
+            failure_class=exc.code or "provider_error",
+            error_detail=exc.message,
+        )
         return web.json_response(
             openai_error(exc.message, code=exc.code, error_type=exc.error_type),
             status=_media_error_status(exc),
@@ -9806,6 +9889,11 @@ async def video_handler(request: web.Request) -> web.Response:
         return web.json_response(result)
     except GatewayError as exc:
         logger.warning("Video request failed: %s", exc)
+        set_access_log_context(
+            request,
+            failure_class=exc.code or "provider_error",
+            error_detail=exc.message,
+        )
         return web.json_response(
             openai_error(exc.message, code=exc.code, error_type=exc.error_type),
             status=_media_error_status(exc),
@@ -9900,6 +9988,11 @@ async def rerank_handler(request: web.Request) -> web.Response:
         return web.json_response(result)
     except GatewayError as exc:
         _emit(exc.code or "error")
+        set_access_log_context(
+            request,
+            failure_class=exc.code or "provider_error",
+            error_detail=exc.message,
+        )
         headers: dict[str, str] = {}
         retry_after = getattr(exc, "headers", {}).get("Retry-After")
         if retry_after is not None:
@@ -10001,6 +10094,11 @@ async def embeddings_handler(request: web.Request) -> web.Response:
         return web.json_response(result)
     except GatewayError as exc:
         _emit(exc.code or "error")
+        set_access_log_context(
+            request,
+            failure_class=exc.code or "provider_error",
+            error_detail=exc.message,
+        )
         headers: dict[str, str] = {}
         retry_after = getattr(exc, "headers", {}).get("Retry-After")
         if retry_after is not None:

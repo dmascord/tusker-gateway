@@ -145,11 +145,28 @@ The observable quality contract is:
 `Retry-After` and recognizes semantic windows such as hourly, daily, and weekly
 limits, subject to the configured cap.
 
-Cooldown scope follows provider semantics: OpenRouter, Google Gemini, Groq, and
-Anthropic are model/model-class scoped, so a 429 from one model does not suppress
-healthy sibling models. Providers without documented model-scoped limits retain
-provider-wide cooldowns. An explicit provider-level cooldown (for example, the
-failure circuit after repeated transport errors) still blocks the whole provider.
+Provider-stated windows are read in both prose ("try again in 15 days") and
+compact form. The compact parser understands `ms`, `s`, `m`, `h` and `d`, and
+components may be space-separated (`15d 8h`), so a monthly quota window is
+recorded at its true length rather than a fraction of it. Before the `d` unit
+was supported, a body reading `resets in 15d 8h` matched only the trailing
+`8h` and cooled the route for 8 hours instead of 15 days 8 hours; a body
+reading `resets in 15d` matched nothing at all and fell through to the static
+quota default.
+
+Cooldown scope follows provider semantics: OpenRouter, Google Gemini, Groq,
+Anthropic, Cohere and OpenCode Go are model/model-class scoped, so a 429 from
+one model does not suppress healthy sibling models. Providers without
+documented model-scoped limits retain provider-wide cooldowns. An explicit
+provider-level cooldown (for example, the failure circuit after repeated
+transport errors) still blocks the whole provider.
+
+OpenCode Go is model-scoped on purpose, and the audit chain confirms the
+upstream really does meter per model: on 2026-11-29 a single account-level
+monthly-limit response hit 16 different models at once, while `hy4-flash-free`
+continued to answer 200 in the same window. Widening that provider to
+account scope would quarantine healthy sibling models on the strength of one
+upstream message.
 
 `CooldownTracker` provides fast in-memory filtering. `PersistentCooldownStore`
 adds SQLite persistence in `cooldowns.db`, records provider/model windows, and

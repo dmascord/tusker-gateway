@@ -35,6 +35,17 @@ async def chat(request: web.Request) -> web.Response:
     try:
         body = await request.json()
     except Exception:
+        # aiohttp raises 413 when the body exceeds client_max_size. Report
+        # that honestly instead of mislabelling an oversized request as
+        # malformed JSON: the distinction matters when triaging a failover
+        # that burned every candidate on "invalid json".
+        limit = request.app._client_max_size  # noqa: SLF001
+        content_length = request.headers.get("Content-Length", "")
+        if content_length.isdigit() and int(content_length) > limit:
+            return web.json_response(
+                {"error": "request body too large", "limit_bytes": limit},
+                status=413,
+            )
         return web.json_response({"error": "invalid json"}, status=400)
 
     provider = str(body.get("provider") or "").strip()
@@ -114,7 +125,15 @@ async def chat(request: web.Request) -> web.Response:
 
 
 def create_app() -> web.Application:
-    app = web.Application()
+    # Gateway chat requests with long tool histories easily exceed aiohttp's
+    # 1 MiB default. The gateway forwards the whole messages/tools payload to
+    # this worker, and a 291K-token turn was being rejected here before any
+    # CLI adapter ran. aiohttp surfaced that as a body-parse failure, which
+    # looked like "invalid json" to the caller and burned every fallback
+    # candidate. Bound it explicitly instead of relying on the tiny default.
+    max_body_mib = int(os.environ.get("TUSKER_WORKER_MAX_BODY_MIB", "16"))
+    max_body = max_body_mib * 1024 * 1024
+    app = web.Application(client_max_size=max_body)
     app.router.add_get("/health", health)
     app.router.add_get("/worker/claude/auth", claude_auth)
     app.router.add_post("/worker/chat", chat)

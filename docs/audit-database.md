@@ -97,6 +97,82 @@ control's intent is unchanged — but the failure mode is now a transactional DB
 error, not an NFS lock error, and the misleading "Upstream provider error"
 wording was removed in the same release (see the 2026-11-24 incident doc).
 
+## Reading the chain: `GET /admin/audit/events`
+
+A read-only query surface over the same table, added so an unattended
+diagnostic agent can see what the gateway recorded without Kubernetes pod-log
+RBAC and without any write capability.
+
+```bash
+curl -s -H "Authorization: Bearer $TUSKER_GATEWAY_API_KEY" \
+  "http://tusker-gateway.hermes.svc.cluster.local:8642/admin/audit/events?event_type=gateway.request&since_seconds=86400&status_min=400&limit=200"
+```
+
+Query parameters: `event_type` (default `gateway.request`), `since_seconds`
+(default 86400), `status_min` (e.g. 400 for failures) and `limit` (default
+200, max 1000). The response is
+`{"events": [...], "count": n, "window": {...}, "scan": {...}}` and each
+event carries its `sequence`, `request_id`, `created_at` and the bounded
+payload the logger stored.
+When provider usage attribution is needed, `GET /admin/usage` also returns
+`provider_usage_sessions`. Each row contains a one-way
+`session_fingerprint`, the caller fingerprint, provider/model, request counts,
+and token counts. The raw client session ID is never stored. The fingerprint is
+derived from the bounded session ID resolved from `x-opencode-session`,
+`x-conversation-id`, `x-session-id`, `x-omp-session-id`, request fields, or the
+stable message-opening fallback. Rows are daily aggregates and represent
+provider attempts, not necessarily distinct user turns; failover attempts can
+therefore produce multiple provider rows for one gateway request.
+
+`scan` reports how far the query actually reached: `scanned`, `matched`,
+`oldest_scanned_at`, `window_exhausted` and `truncated`. Always read
+`truncated` before treating a result as a complete view of the window.
+
+The route is gated on a dedicated **`diagnostics:read`** scope rather than
+`admin:read`. A key holding only `diagnostics:read` reaches this route and is
+refused on every other admin route — including `/admin/keys` and the config
+snapshot — so an agent granted it cannot read credentials or change
+configuration. `admin:read` continues to work on the route.
+
+`status_min` is applied after JSON decoding, because `payload` is stored as
+text on both SQLite and PostgreSQL. The query therefore pages backwards by
+primary key until it has `limit` matching rows or exhausts the window.
+Filtering a single bounded batch would let newer successes hide older
+failures: on the live gateway the newest 1,000 request rows covered only
+about 67 minutes, so a query that claimed a 24-hour window silently omitted
+failures from earlier in that window. A burst that had definitely happened
+appeared to have never occurred, and its visibility slid forward as more
+traffic arrived. When the scan stops with rows still inside the window,
+`truncated` is `true` so the caller can distinguish a partial view from a
+complete one.
+
+## Attributing a rejection
+
+Every `gateway.request` event carries the gateway's own routing context,
+including `failure_class` and `error_detail`. These name why a request was
+refused, so an operator can triage a burst of 429s from the chain alone
+rather than by reading the deployment environment.
+
+The pre-dispatch guards each record their own reason:
+
+| `failure_class` | Set by | `error_detail` |
+|---|---|---|
+| `provider_cooldown` | the cooldown gate | `<provider>/<model> is in cooldown` |
+| `ratelimit_blocked` | the per-key rate limiter | the limit policy (`rate limit exceeded (refill 10.0/s, burst 20.0)`) |
+| `budget_blocked` | the budget tracker | the exceeded cap |
+
+The media handlers (rerank, embeddings, images, TTS, transcription, video)
+record the same two fields when a `GatewayError` escapes them, so a 503 from
+an unavailable media provider names the error code and message instead of
+appearing as a bare status. Before that, such an event carried no
+`provider`, `failure_class` or `error_detail`, and an operator could not
+tell "provider cooling down" from "no API key" from "no eligible route".
+
+The rate-limit and budget guards previously discarded their reason, so their
+events carried only a bare 429 status and were indistinguishable from each
+other and from any other pre-dispatch guard. A burst of 429s in the chain was
+therefore unattributable without inspecting the running configuration.
+
 ## Rationale and trade-offs
 
 - **Removes the shared-file lock:** no `flock` over NFS, so stale share-manager

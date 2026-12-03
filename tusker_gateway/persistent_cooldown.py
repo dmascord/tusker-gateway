@@ -262,6 +262,50 @@ class PersistentCooldownStore:
         logger.info('hydrated %d cooldowns from store', loaded)
         return loaded
 
+    def rehydrate(self, tracker: CooldownTracker) -> int:
+        """Merge stored cooldowns into the tracker, widening but never shrinking.
+
+        A multi-replica deployment writes cooldowns to this shared store on
+        every event, but only hydrates it once at process start. A replica
+        that never saw the 429 keeps dispatching upstream for the whole
+        window: on 2026-11-30 the same ``opencode-go`` models were dispatched
+        at 11:23Z and again at 13:05Z despite a 15-day quota cooldown.
+
+        Re-running :meth:`hydrate` is not safe here: setting a cooldown
+        replaces rather than extends, so a stored ``updated_at`` older than
+        a longer live window could shorten it. This method therefore applies
+        only the rows whose stored window is longer than the tracker already
+        holds, taking ``max(existing_until, stored_until)``.
+        """
+        now_wall = time.time()
+        loaded = 0
+        with self._connect() as conn:
+            for provider, model, until_epoch in conn.execute(
+                "SELECT provider, model, until_epoch FROM cooldowns"
+            ):
+                remaining = until_epoch - now_wall
+                if remaining <= 0:
+                    continue
+                current = tracker._cooldowns.get((provider, model))
+                monotonic_until = time.monotonic() + remaining
+                if current is not None and current.until >= monotonic_until:
+                    continue
+                tracker.cooldown(provider, model, remaining)
+                loaded += 1
+            for provider, until_epoch in conn.execute(
+                "SELECT provider, until_epoch FROM provider_cooldowns"
+            ):
+                remaining = until_epoch - now_wall
+                if remaining <= 0:
+                    continue
+                current = tracker._provider_default.get(provider)
+                monotonic_until = time.monotonic() + remaining
+                if current is not None and current.until >= monotonic_until:
+                    continue
+                tracker.cooldown(provider, "", remaining)
+                loaded += 1
+        return loaded
+
     def clear(self, provider: str, model: str) -> None:
         with self._connect() as conn:
             conn.execute(

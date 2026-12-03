@@ -42,6 +42,36 @@ def test_capacity_controller_fails_fast_at_local_limit(monkeypatch):
     second.release()
 
 
+def test_session_usage_is_hashed_and_aggregated(tmp_path):
+    db = ProviderUsageDB(str(tmp_path / "provider_usage.db"))
+    db.record(
+        provider="openai-codex",
+        model="gpt-6-luna",
+        success=True,
+        prompt_tokens=12,
+        completion_tokens=8,
+        session_id="session-a",
+        caller_fingerprint="caller-a",
+    )
+    db.record(
+        provider="openai-codex",
+        model="gpt-6-luna",
+        success=True,
+        prompt_tokens=3,
+        completion_tokens=2,
+        session_id="session-a",
+        caller_fingerprint="caller-a",
+    )
+
+    row = db.session_status()["rows"][0]
+    assert row["session_fingerprint"] != "session-a"
+    assert len(row["session_fingerprint"]) == 64
+    assert row["caller_fingerprint"] == "caller-a"
+    assert row["requests"] == 2
+    assert row["prompt_tokens"] == 15
+    assert row["completion_tokens"] == 10
+
+
 def test_usage_ledger_aggregates_daily_provider_counters(tmp_path):
     db = ProviderUsageDB(str(tmp_path / "provider_usage.db"))
     db.record(

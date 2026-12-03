@@ -44,6 +44,7 @@ from tusker_gateway.errors import GatewayError, openai_error
 from tusker_gateway.health import health_handler, ready_handler, status_handler
 from tusker_gateway.memory import hindsight_compat_handler, hindsight_version_handler, memory_handler
 from tusker_gateway.admin import (
+    admin_audit_events,
     admin_breakers,
     admin_catalog,
     admin_claude_auth_status,
@@ -524,6 +525,18 @@ def create_app() -> web.Application:
             name="retention-maintenance",
         )
         startup_log.info("retention maintenance task started")
+        # Re-hydrate persistent cooldowns so a replica that never saw a 429
+        # still honours the shared store's windows. With more than one
+        # replica, pod-local tracker state diverges the moment one pod
+        # records a long quota cooldown; startup hydration alone leaves that
+        # window unenforced on the other pod until a restart.
+        from tusker_gateway.maintenance import cooldown_rehydration_loop
+
+        app["cooldown_rehydration_task"] = asyncio.create_task(
+            cooldown_rehydration_loop(stop_event),
+            name="cooldown-rehydration",
+        )
+        startup_log.info("cooldown rehydration task started")
         media_qualification_enabled = os.environ.get(
             "TUSKER_MEDIA_QUALIFICATION_ENABLED", "0"
         ).strip().lower()
@@ -680,6 +693,7 @@ def create_app() -> web.Application:
     app.router.add_get("/admin/breakers", admin_breakers)
     app.router.add_get("/admin/keys", admin_keys)
     app.router.add_get("/admin/usage", admin_usage)
+    app.router.add_get("/admin/audit/events", admin_audit_events)
     app.router.add_get("/status", status_handler)
     app.router.add_get("/metrics", metrics_handler)
     app.router.add_get("/dashboard", dashboard_handler)

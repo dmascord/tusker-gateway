@@ -1,3 +1,5 @@
+import pytest
+
 from tusker_gateway.cooldown import CooldownTracker
 
 
@@ -266,3 +268,77 @@ def test_opencode_go_model_scoped_cooldown_does_not_block_sibling_models():
     assert tracker.is_cooldown("opencode-go", "glm-5.3-flash")
     assert not tracker.is_cooldown("opencode-go", "beam-free")
     assert not tracker.is_cooldown("opencode-go", "deepseek-v4.1-flash-free")
+
+
+def test_day_unit_is_parsed_in_quota_cooldown():
+    """Providers state monthly quotas as ``15d`` / ``15d 8h`` (opencode-go).
+
+    The compound-duration parser only knew ``ms``/``s``/``m``/``h``, so
+    ``15d 8h`` failed to match as a whole and the regex latched onto the
+    trailing ``8h``: the route cooled for 8 hours instead of 15 days 8 hours,
+    a 46x under-estimate that re-probes an exhausted account for the whole
+    window.
+    """
+    from tusker_gateway.cooldown import _cooldown_seconds_for_429
+
+    body = (
+        '{"type":"error","error":{"type":"GoUsageLimitError","message":'
+        '"OpenCode Go usage limit reached (monthly, resets in 15d 8h). '
+        'To keep going now, turn on Extra Usage."}}'
+    )
+    assert _cooldown_seconds_for_429({"body": body, "headers": {}}) == 15 * 86400 + 8 * 3600
+
+
+def test_day_only_quota_cooldown_uses_the_day_duration():
+    """``resets in 15d`` alone must not fall through to the quota default.
+
+    The compound regex did not know the ``d`` unit, so a day-only window
+    matched nothing and the quota-hint branch returned the static default
+    (3600s unless ``TUSKER_RETRY_QUOTA_COOLDOWN`` says otherwise) instead of
+    the stated 15 days.
+    """
+    from tusker_gateway.cooldown import _cooldown_seconds_for_429
+
+    body = "OpenCode Go usage limit reached (monthly, resets in 15d)."
+    assert _cooldown_seconds_for_429({"body": body, "headers": {}}) == 15 * 86400
+
+
+def test_day_duration_composes_with_smaller_units():
+    """A full compound day window sums every component."""
+    from tusker_gateway.cooldown import _cooldown_seconds_for_429
+
+    body = "usage limit reached (resets in 15d 8h 45m 30s)"
+    assert _cooldown_seconds_for_429({"body": body, "headers": {}}) == (
+        15 * 86400 + 8 * 3600 + 45 * 60 + 30
+    )
+
+
+def test_day_duration_keeps_existing_units_working():
+    """Adding the ``d`` unit must not disturb the units already supported."""
+    from tusker_gateway.cooldown import _cooldown_seconds_for_429
+
+    assert _cooldown_seconds_for_429(
+        {"body": "Please retry in 15h45m48.711411753s", "headers": {}}
+    ) == pytest.approx(15 * 3600 + 45 * 60 + 48, abs=1)
+
+    assert _cooldown_seconds_for_429(
+        {"body": "wait 2m5s and try again", "headers": {}}
+    ) == 125.0
+
+    assert _cooldown_seconds_for_429(
+        {"body": "retry after 250ms", "headers": {}}
+    ) == 30.0
+
+    assert _cooldown_seconds_for_429(
+        {"body": "usage limit reached (resets in 8h)", "headers": {}}
+    ) == 8 * 3600
+
+
+def test_day_unit_does_not_fire_on_unrelated_text():
+    """A stray ``d`` after a number must not start a day window."""
+    from tusker_gateway.cooldown import _cooldown_seconds_for_429
+
+    # No duration token at all: falls back to the rate-limit default.
+    assert _cooldown_seconds_for_429(
+        {"body": "see https://example.com/docs/abc 5 items", "headers": {}}
+    ) == 60.0
