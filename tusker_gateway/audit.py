@@ -711,6 +711,11 @@ def _base_event(request: web.Request, status: int, started: float) -> dict[str, 
             }
         )
     event.update(get_access_log_context(request))
+    conversation_id = request.get("_conversation_id")
+    if conversation_id:
+        event["session_fingerprint"] = hashlib.sha256(
+            str(conversation_id).encode("utf-8")
+        ).hexdigest()
     if request.get("_deadline_exceeded"):
         event["reason"] = "request_timeout"
     if request.get("_stream_error"):

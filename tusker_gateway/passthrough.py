@@ -2258,11 +2258,15 @@ class PassthroughClient:
         http_client: aiohttp.ClientSession,
         catalog_registry: Any | None = None,
         credential_rotators: dict[str, CodexTokenRotator] | None = None,
+        conversation_id: str | None = None,
+        caller_fingerprint: str | None = None,
     ):
         self._config = config
         self._quality = quality_db
         self._http = http_client
         self._catalog_registry = catalog_registry
+        self._conversation_id = conversation_id
+        self._caller_fingerprint = caller_fingerprint
         self._usage = ProviderUsageDB(
             default_provider_usage_db_path(config.get("quality_db_path", "data/quality.db"))
         )
@@ -2376,6 +2380,8 @@ class PassthroughClient:
         capacity_rejected: bool = False,
         result: dict[str, Any] | None = None,
         group: str | None = None,
+        conversation_id: str | None = None,
+        caller_fingerprint: str | None = None,
     ) -> None:
         """Persist bounded provider usage counters; never affect a request."""
         try:
@@ -2393,6 +2399,8 @@ class PassthroughClient:
                 capacity_rejected=capacity_rejected,
                 prompt_tokens=prompt_tokens,
                 completion_tokens=completion_tokens,
+                session_id=conversation_id or self._conversation_id,
+                caller_fingerprint=caller_fingerprint or self._caller_fingerprint,
             )
         except Exception:
             logger.debug(
@@ -2543,6 +2551,7 @@ class PassthroughClient:
         extra_headers: dict[str, str] | None = None,
         extra_body: dict[str, Any] | None = None,
         conversation_id: str | None = None,
+        caller_fingerprint: str | None = None,
         upstream_gateway: str | None = None,
         rtk_compress: bool = True,
         metrics_registry: Any | None = None,
@@ -3386,6 +3395,11 @@ class PassthroughClient:
                     rotator.cooldown_credential(
                         used_fp, seconds, label=used_label, identity=identity
                     )
+                    self._record_usage(
+                        provider,
+                        model,
+                        success=False,
+                    )
                     last_exc = exc
                     logger.warning(
                         "codex quota 429 provider=%s model=%s credential=%s "
@@ -3490,6 +3504,12 @@ class PassthroughClient:
             )
             latency_ms = (time.monotonic() - start) * 1000
             await self._record_quality(provider, model, True, latency_ms)
+            self._record_usage(
+                provider,
+                model,
+                success=True,
+                result=result,
+            )
             return result
         # All attempts exhausted (every credential returned quota 429).
         if last_exc is not None:

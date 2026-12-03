@@ -526,6 +526,7 @@ async def admin_usage(request: web.Request) -> web.Response:
 
     result: dict[str, Any] = {
         "provider_usage": provider_usage.status(),
+        "provider_usage_sessions": provider_usage.session_status(),
         "provider_capacity": capacity_controller().snapshot(),
     }
     if ratelimit is not None:

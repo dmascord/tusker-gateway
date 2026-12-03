@@ -78,6 +78,7 @@ _ACCESS_LOG_FIELDS = frozenset({
     "cache_status",
     "tokens_in",
     "tokens_out",
+    "session_fingerprint",
     "error_detail",
     # Per-attempt protocol diagnostics. Computed cheaply from
     # tusker_gateway.protocol_compat at candidate-select time so operators
@@ -169,6 +170,7 @@ class AccessLog:
         error: str | None = None,
         error_detail: str | None = None,
         failure_class: str | None = None,
+        session_fingerprint: str | None = None,
         protocol_family: str | None = None,
         protocol_confidence: str | None = None,
         endpoint_id: str | None = None,
@@ -222,6 +224,8 @@ class AccessLog:
             record["client_profile_source"] = getattr(profile, "detection_source", "unknown")
             record["key_fingerprint_64"] = getattr(profile, "key_fingerprint_64", "unknown")
             record["key_fingerprint_short"] = getattr(profile, "key_fingerprint_short", "unknown")
+        if session_fingerprint:
+            record["session_fingerprint"] = session_fingerprint
 
         # Upstream details
         if provider:

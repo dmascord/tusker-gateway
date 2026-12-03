@@ -115,6 +115,24 @@ async def test_rate_limited_request_records_its_reason_in_the_audit_chain(
     assert record.get("failure_class") == "ratelimit_blocked", record
     assert record.get("error_detail"), record
 
+@pytest.mark.asyncio
+async def test_audit_records_resolved_session_fingerprint(audited_client):
+    client, audit_path = await audited_client(rate_limit=True, budget=False)
+    session_id = "sillage-conversation-123"
+    resp = await client.post(
+        "/v1/chat/completions",
+        json={
+            "model": "hermes-code",
+            "messages": [{"role": "user", "content": "hi"}],
+            "session_id": session_id,
+        },
+        headers={"Authorization": f"Bearer {API_KEY}"},
+    )
+    assert resp.status == 429, await resp.text()
+    refused = _refusals(audit_path)
+    assert refused
+    assert len(refused[-1].get("session_fingerprint", "")) == 64
+
 
 @pytest.mark.asyncio
 async def test_budget_blocked_request_records_its_reason_in_the_audit_chain(

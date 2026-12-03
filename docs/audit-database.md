@@ -114,6 +114,15 @@ Query parameters: `event_type` (default `gateway.request`), `since_seconds`
 `{"events": [...], "count": n, "window": {...}, "scan": {...}}` and each
 event carries its `sequence`, `request_id`, `created_at` and the bounded
 payload the logger stored.
+When provider usage attribution is needed, `GET /admin/usage` also returns
+`provider_usage_sessions`. Each row contains a one-way
+`session_fingerprint`, the caller fingerprint, provider/model, request counts,
+and token counts. The raw client session ID is never stored. The fingerprint is
+derived from the bounded session ID resolved from `x-opencode-session`,
+`x-conversation-id`, `x-session-id`, `x-omp-session-id`, request fields, or the
+stable message-opening fallback. Rows are daily aggregates and represent
+provider attempts, not necessarily distinct user turns; failover attempts can
+therefore produce multiple provider rows for one gateway request.
 
 `scan` reports how far the query actually reached: `scanned`, `matched`,
 `oldest_scanned_at`, `window_exhausted` and `truncated`. Always read

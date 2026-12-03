@@ -64,6 +64,7 @@ from tusker_gateway.identity import (
     provider_patterns_for_request,
 )
 from tusker_gateway.observability import set_access_log_context
+from tusker_gateway.provider_usage import caller_fingerprint_for, session_fingerprint_for
 from tusker_gateway.passthrough import PassthroughClient
 from tusker_gateway.pools import PoolManager
 from tusker_gateway.quality import QualityDB
@@ -442,6 +443,9 @@ async def _call_with_pool_fallback_anthropic(
                                           tool_choice=body.get("tool_choice"),
                                           extra_body=_build_extra_body(body) or None,
                                           conversation_id=conversation_id,
+                                          caller_fingerprint=caller_fingerprint_for(
+                                              extract_api_key(request) if request is not None else None
+                                          ),
                                           request_id=(
                                               request.get("_request_id")
                                               if request is not None
@@ -554,6 +558,9 @@ async def _call_with_pool_fallback_anthropic(
                                       tool_choice=body.get("tool_choice"),
                                       extra_body=_build_extra_body(body) or None,
                                       conversation_id=conversation_id,
+                                      caller_fingerprint=caller_fingerprint_for(
+                                          extract_api_key(request) if request is not None else None
+                                      ),
                                       rtk_compress=_rtk_opt_out(request))
             if isinstance(result, dict):
                 result = normalize_response_tool_calls(
@@ -755,10 +762,16 @@ async def anthropic_messages_handler(request: web.Request) -> web.Response | web
                 request.app["http_session"],
                 catalog_registry=request.app.get("catalog_registry"),
                 credential_rotators=request.app.get("credential_rotators"),
+                conversation_id=conversation_id,
+                caller_fingerprint=caller_fingerprint_for(api_key),
             )
             tools = openai_body.pop("tools", None)
             pool_name = _pool_name_for_anthropic(original_model)
             set_access_log_context(request, pool=pool_name)
+            set_access_log_context(
+                request,
+                session_fingerprint=session_fingerprint_for(conversation_id),
+            )
 
             # Rate-limit pre-flight.
             if ratelimit is not None and api_key:

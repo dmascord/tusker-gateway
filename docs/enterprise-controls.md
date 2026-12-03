@@ -331,7 +331,7 @@ running gateway under `/admin/*`:
 | `GET /admin/cooldowns` | Active model/provider cooldowns |
 | `GET /admin/breakers` | Circuit-breaker states |
 | `GET /admin/keys` | API-key fingerprints + identity principals/allowlists (never raw keys) |
-| `GET /admin/usage` | Provider usage counters, capacity state, rate-limiter buckets |
+| `GET /admin/usage` | Provider usage counters, per-session hashed attribution, capacity state, rate-limiter buckets |
 
 Authentication matches `/status`: a valid `Authorization: Bearer <key>`.
 Identity-profiled callers additionally need the `admin:read` scope; legacy

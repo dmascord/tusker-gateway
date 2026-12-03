@@ -5640,6 +5640,7 @@ async def _call_with_pool_fallback(
                         request_id=request_id,
                     ),
                     conversation_id=conversation_id,
+                    caller_fingerprint=request.get("_caller_fingerprint"),
                     metrics_registry=metrics_registry,
                     request_id=request_id,
                     pool=pool_name,
@@ -6155,6 +6156,7 @@ async def _call_with_pool_fallback(
                         request_id=request_id,
                     ),
                     conversation_id=conversation_id,
+                    caller_fingerprint=request.get("_caller_fingerprint"),
                     metrics_registry=metrics_registry,
                     request_id=request_id,
                     pool=pool_name,
@@ -7858,6 +7860,8 @@ async def chat_completions_handler(request: web.Request) -> web.Response | web.S
                 request.app["http_session"],
                 catalog_registry=request.app.get("catalog_registry"),
                 credential_rotators=request.app.get("credential_rotators"),
+                conversation_id=request.get("_conversation_id"),
+                caller_fingerprint=request.get("_caller_fingerprint"),
             )
             tools = body.get("tools") if isinstance(body.get("tools"), list) else None
             if os.environ.get("TUSKER_TOOL_DIAGNOSTICS", "0").strip().lower() in {
@@ -7951,6 +7955,13 @@ async def chat_completions_handler(request: web.Request) -> web.Response | web.S
             conversation_id = _request_conversation_id(request, body, api_key)
             from tusker_gateway.native_question import set_conversation_context
             set_conversation_context(conversation_id)
+            from tusker_gateway.provider_usage import caller_fingerprint_for, session_fingerprint_for
+            request["_conversation_id"] = conversation_id
+            request["_caller_fingerprint"] = caller_fingerprint_for(api_key)
+            set_access_log_context(
+                request,
+                session_fingerprint=session_fingerprint_for(conversation_id),
+            )
             set_access_log_context(request, pool=pool_name)
 
             # Model id clients must see: the requested virtual alias for
@@ -9072,14 +9083,6 @@ async def _responses_handler_impl(request: web.Request) -> web.Response | web.St
         pool_name = _pool_name(chat_body) or "passthrough"
         budget_pool = pool_name
         budget_units = _estimated_tokens(chat_body["messages"])
-        set_access_log_context(request, pool=pool_name)
-        client = PassthroughClient(
-            config,
-            request.app.get("quality_db") or QualityDB(config["quality_db_path"]),
-            request.app["http_session"],
-            catalog_registry=request.app.get("catalog_registry"),
-            credential_rotators=request.app.get("credential_rotators"),
-        )
         conversation_id = _request_conversation_id(
             request,
             {**body, "messages": messages},
@@ -9087,6 +9090,24 @@ async def _responses_handler_impl(request: web.Request) -> web.Response | web.St
         )
         from tusker_gateway.native_question import set_conversation_context
         set_conversation_context(conversation_id)
+        from tusker_gateway.provider_usage import caller_fingerprint_for, session_fingerprint_for
+        caller_fingerprint = caller_fingerprint_for(_resolve_api_key(request))
+        request["_conversation_id"] = conversation_id
+        request["_caller_fingerprint"] = caller_fingerprint
+        set_access_log_context(
+            request,
+            pool=pool_name,
+            session_fingerprint=session_fingerprint_for(conversation_id),
+        )
+        client = PassthroughClient(
+            config,
+            request.app.get("quality_db") or QualityDB(config["quality_db_path"]),
+            request.app["http_session"],
+            catalog_registry=request.app.get("catalog_registry"),
+            credential_rotators=request.app.get("credential_rotators"),
+            conversation_id=conversation_id,
+            caller_fingerprint=caller_fingerprint,
+        )
         cache: ResponseCache | None = request.app.get("cache")
         sem_cache = request.app.get("semantic_cache")
         breaker: CircuitBreaker | None = request.app.get("breaker")
