@@ -660,9 +660,150 @@ def test_privacy_pool_diagnostics_name_the_unqualified_route(tmp_path, caplog):
 
     diagnostics = "\n".join(record.getMessage() for record in caplog.records)
     assert (
-        "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017=tool_qualification"
+        "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017=tool_qualification:missing"
         in diagnostics
     )
+
+
+def test_tool_qualification_reason_distinguishes_transient_from_definitive(
+    tmp_path, caplog
+):
+    """A rate-limited probe must read as transient, not as a capability verdict.
+
+    The generic ``tool_qualification`` reason could not tell an operator
+    whether a route was held back because its last probe was rate-limited
+    (retryable) or because the model genuinely failed the tool contract
+    (a real capability verdict).
+    """
+    manager = PoolManager(
+        {
+            "pools": {
+                "code": PoolConfig(
+                    name="code",
+                    auto_catalog=False,
+                    require_tool_qualification=True,
+                    models=[
+                        {"provider": "groq", "model": "transient-probe", "auto_discovered": True},
+                        {"provider": "groq", "model": "definitive-probe", "auto_discovered": True},
+                        {"provider": "groq", "model": "qualified-probe", "auto_discovered": True},
+                    ],
+                )
+            },
+            "quality_db_path": str(tmp_path / "quality.db"),
+            "tool_capability_db_path": str(tmp_path / "capability.db"),
+            "model_capability_db_path": str(tmp_path / "model-capability.db"),
+            "excluded_providers": [],
+            "provider_api_keys": {"groq": "k-groq"},
+        }
+    )
+    manager._tool_capabilities.record(
+        provider="groq",
+        model="transient-probe",
+        level=ToolCapabilityLevel.UNAVAILABLE,
+        status="unavailable",
+        http_status=429,
+        failure_class="rate_limited",
+    )
+    manager._tool_capabilities.record(
+        provider="groq",
+        model="definitive-probe",
+        level=ToolCapabilityLevel.UNSUPPORTED,
+        status="failed",
+        http_status=200,
+        finish_reason="stop",
+        failure_class="no_tool_call",
+    )
+    manager._tool_capabilities.record(
+        provider="groq",
+        model="qualified-probe",
+        level=ToolCapabilityLevel.STRICT_STRUCTURED_STREAM,
+        status="passed",
+        http_status=200,
+        tool_call_count=1,
+        structured_stream=True,
+        arguments_valid=True,
+        arguments_match=True,
+        finish_reason="tool_calls",
+    )
+
+    with caplog.at_level(logging.INFO, logger="tusker_gateway.pools"):
+        chosen = manager.select("code")
+
+    assert chosen == ("groq", "qualified-probe")
+    diagnostics = "\n".join(record.getMessage() for record in caplog.records)
+    # A transient (UNAVAILABLE) probe is a hold-back, not a capability
+    # verdict: the reason must say so and name the failure class.
+    assert (
+        "groq/transient-probe=tool_qualification:transient_holdback:rate_limited"
+        in diagnostics
+    )
+    # A definitive failure names the actual probe status.
+    assert "groq/definitive-probe=tool_qualification:failed:no_tool_call" in diagnostics
+
+
+def test_tool_qualification_reason_without_failure_class(tmp_path, caplog):
+    """A transient probe with no failure_class must not repeat the verdict.
+
+    Appending the failure class unconditionally produced reasons like
+    ``tool_qualification:unavailable:unavailable``. The verdict segment
+    must come from the gate outcome, and the failure class suffix must be
+    omitted when the probe recorded none.
+    """
+    manager = PoolManager(
+        {
+            "pools": {
+                "code": PoolConfig(
+                    name="code",
+                    auto_catalog=False,
+                    require_tool_qualification=True,
+                    models=[
+                        {
+                            "provider": "groq",
+                            "model": "unattributed-probe",
+                            "auto_discovered": True,
+                        },
+                        {"provider": "groq", "model": "qualified-probe"},
+                    ],
+                )
+            },
+            "quality_db_path": str(tmp_path / "quality.db"),
+            "tool_capability_db_path": str(tmp_path / "capability.db"),
+            "model_capability_db_path": str(tmp_path / "model-capability.db"),
+            "excluded_providers": [],
+            "provider_api_keys": {"groq": "k-groq"},
+        }
+    )
+    manager._tool_capabilities.record(
+        provider="groq",
+        model="unattributed-probe",
+        level=ToolCapabilityLevel.UNAVAILABLE,
+        status="unavailable",
+        http_status=503,
+        failure_class="upstream_error",
+    )
+    manager._tool_capabilities.record(
+        provider="groq",
+        model="qualified-probe",
+        level=ToolCapabilityLevel.STRICT_STRUCTURED_STREAM,
+        status="passed",
+        http_status=200,
+        tool_call_count=1,
+        structured_stream=True,
+        arguments_valid=True,
+        arguments_match=True,
+        finish_reason="tool_calls",
+    )
+
+    with caplog.at_level(logging.INFO, logger="tusker_gateway.pools"):
+        chosen = manager.select("code")
+
+    assert chosen == ("groq", "qualified-probe")
+    diagnostics = "\n".join(record.getMessage() for record in caplog.records)
+    assert (
+        "groq/unattributed-probe=tool_qualification:transient_holdback:upstream_error"
+        in diagnostics
+    )
+    assert "tool_qualification:unavailable:unavailable" not in diagnostics
 
 
 def test_sticky_selection_is_logged(tmp_path, caplog):

@@ -302,6 +302,21 @@ how many entries were omitted (`omitted=<n>`). Routes naming commonly-asked
 model families (`deepseek`, `glm-5.3-flash`) are listed first, so a truncated
 line still names the route an operator was asking about.
 
+The `tool_qualification` exclusion reason carries the gate's verdict, so a
+transient hold-back is distinguishable from a capability verdict:
+
+| Reason | Meaning |
+|---|---|
+| `tool_qualification:missing` | No qualification record exists for the route. |
+| `tool_qualification:transient_holdback:<failure_class>` | The last probe hit a provider 429/5xx/transport failure. Availability, not the tool contract — retryable once the route recovers. |
+| `tool_qualification:auth_failed` | The probe was rejected with 401/403. The credential cannot access the model; only credential rotation recovers it. |
+| `tool_qualification:failed:<failure_class>` | The probe answered and did not produce a usable tool call. A real capability verdict. |
+
+The verdict segment comes from the gate outcome (the probe level), not from
+the stored status string, and the optional suffix is the probe's
+`failure_class`, omitted when the probe recorded none. Other exclusion
+reasons are unchanged.
+
 All three selection paths are covered: a normal ranked selection, a
 session-sticky reuse (logged as `score=sticky`, because the sticky path
 returns before the candidate filter loop), and the no-quality-evidence

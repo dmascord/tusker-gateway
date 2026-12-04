@@ -2024,7 +2024,27 @@ class PoolManager:
                 allow_structured_tool_fallback=allow_structured_tool_fallback,
                 allow_tool_compatibility_fallback=allow_tool_compatibility_fallback,
             ):
-                _exclude(s, "behavioral_tools", "tool_qualification")
+                # The reason must describe why the *gate* rejected the
+                # route, not merely echo record fields. The gate denies for
+                # distinct cases: no record at all; a record whose probe
+                # level is UNAVAILABLE (availability, not a verdict);
+                # AUTH_FAILED (credential rotation required); or a real
+                # behavioral failure (no tool call, unsupported contract).
+                tool_record = (tool_capability_cache or {}).get((s.provider, s.model))
+                if tool_record is None:
+                    tool_reason = "tool_qualification:missing"
+                else:
+                    failure_class = str(tool_record.failure_class or "").strip().lower()
+                    if tool_record.level == ToolCapabilityLevel.AUTH_FAILED:
+                        verdict = "auth_failed"
+                    elif tool_record.transient_for_tools:
+                        verdict = "transient_holdback"
+                    else:
+                        verdict = str(tool_record.status or "unknown").strip().lower()
+                    tool_reason = f"tool_qualification:{verdict}"
+                    if failure_class:
+                        tool_reason += f":{failure_class}"
+                _exclude(s, "behavioral_tools", tool_reason)
                 filtered_tool_capability_models.append(f"{s.provider}/{s.model}")
                 continue
             if (
