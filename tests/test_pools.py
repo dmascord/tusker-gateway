@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import json
+import logging
 import tempfile
 import pytest
 from typing import Any
@@ -542,6 +543,202 @@ def test_caller_provider_policy_filters_pool_before_selection():
             "m2",
         )
         assert manager.select("test", allowed_providers=()) is None
+
+
+def test_selection_diagnostics_name_the_excluded_route_and_reason(tmp_path, caplog):
+    """A preferred route that is filtered out must be named with its reason.
+
+    Regression for the "why is DeepSeek not served?" question: the selector
+    only reported filter *counts*, so an operator could not tell whether a
+    route was filtered out or simply ranked below the winner.
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        manager = PoolManager(
+            {
+                "pools": {
+                    "test": PoolConfig(
+                        name="test",
+                        models=[
+                            {"provider": "groq", "model": "m1"},
+                            {"provider": "openai", "model": "m2"},
+                        ],
+                    )
+                },
+                "quality_db_path": os.path.join(tmpdir, "quality.db"),
+                "provider_api_keys": {"groq": "k-groq", "openai": "k-openai"},
+            }
+        )
+        manager._cooldowns.cooldown("openai", "m2", 600.0)
+
+        with caplog.at_level(logging.INFO, logger="tusker_gateway.pools"):
+            manager.select("test")
+
+    diagnostics = "\n".join(record.getMessage() for record in caplog.records)
+    assert "selection diagnostics" in diagnostics
+    assert "openai/m2=cooldown" in diagnostics
+
+
+def test_selection_outcome_reports_the_winner_and_tier(tmp_path, caplog):
+    """The winning route, its score, and its tier must be observable."""
+    with tempfile.TemporaryDirectory() as tmpdir:
+        manager = PoolManager(
+            {
+                "pools": {
+                    "test": PoolConfig(
+                        name="test",
+                        models=[
+                            {"provider": "groq", "model": "m1"},
+                            {"provider": "openai", "model": "m2"},
+                        ],
+                    )
+                },
+                "quality_db_path": os.path.join(tmpdir, "quality.db"),
+                "provider_api_keys": {"groq": "k-groq", "openai": "k-openai"},
+            }
+        )
+
+        with caplog.at_level(logging.INFO, logger="tusker_gateway.pools"):
+            chosen = manager.select("test")
+
+    outcome = "\n".join(record.getMessage() for record in caplog.records)
+    assert "selected=" in outcome
+    assert f"selected={chosen[0]}/{chosen[1]}" in outcome
+    assert "tier_size=" in outcome
+
+
+def test_privacy_pool_diagnostics_name_the_unqualified_route(tmp_path, caplog):
+    """A curated privacy route with no tool qualification must be named.
+
+    The privacy pool requires tool qualification, so a route with no
+    qualification record is dropped. The diagnostics must say which route
+    was dropped and why, otherwise the pool looks like it simply preferred
+    another model.
+    """
+    manager = PoolManager(
+        {
+            "pools": {
+                "privacy": PoolConfig(
+                    name="privacy",
+                    zdr=True,
+                    require_tool_qualification=True,
+                    models=[
+                        {
+                            "provider": "synthetic",
+                            "model": "hf:deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                            "input_modalities": ["text"],
+                        },
+                        {
+                            "provider": "synthetic",
+                            "model": "hf:zai-org/GLM-5.3-Flash",
+                            "input_modalities": ["text"],
+                        },
+                    ],
+                ),
+            },
+            "quality_db_path": str(tmp_path / "quality.db"),
+            "tool_capability_db_path": str(tmp_path / "capability.db"),
+            "model_capability_db_path": str(tmp_path / "model-capability.db"),
+            "excluded_providers": [],
+            "provider_api_keys": {"synthetic": "test"},
+        }
+    )
+    manager._tool_capabilities.record(
+        provider="synthetic",
+        model="hf:zai-org/GLM-5.3-Flash",
+        level=ToolCapabilityLevel.STRICT_STRUCTURED_STREAM,
+        status="passed",
+        http_status=200,
+        tool_call_count=1,
+        structured_stream=True,
+        arguments_valid=True,
+        arguments_match=True,
+        finish_reason="tool_calls",
+    )
+
+    with caplog.at_level(logging.INFO, logger="tusker_gateway.pools"):
+        manager.select("privacy")
+
+    diagnostics = "\n".join(record.getMessage() for record in caplog.records)
+    assert (
+        "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017=tool_qualification"
+        in diagnostics
+    )
+
+
+def test_sticky_selection_is_logged(tmp_path, caplog):
+    """A session-sticky reuse must be visible in the selection log.
+
+    The sticky path returns before the candidate filter loop, so without
+    its own line a sticky session is indistinguishable from a pool that
+    simply kept ranking the same route first.
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        manager = PoolManager(
+            {
+                "pools": {
+                    "test": PoolConfig(
+                        name="test",
+                        models=[
+                            {"provider": "groq", "model": "m1"},
+                            {"provider": "openai", "model": "m2"},
+                        ],
+                    )
+                },
+                "quality_db_path": os.path.join(tmpdir, "quality.db"),
+                "provider_api_keys": {"groq": "k-groq", "openai": "k-openai"},
+            }
+        )
+
+        with caplog.at_level(logging.INFO, logger="tusker_gateway.pools"):
+            first = manager.select("test", session_id="sticky")
+            second = manager.select("test", session_id="sticky")
+
+    assert first == second
+    outcome = "\n".join(record.getMessage() for record in caplog.records)
+    assert "score=sticky" in outcome
+
+
+def test_diagnostics_prioritise_watched_routes_over_truncation(tmp_path, caplog):
+    """A watched route must survive the excluded-list truncation.
+
+    The excluded list is capped at 12 entries. Without prioritisation the
+    route an operator asked about can be the one dropped by the cut.
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        manager = PoolManager(
+            {
+                "pools": {
+                    "test": PoolConfig(
+                        name="test",
+                        models=[
+                            {"provider": "groq", "model": "m0"},
+                            *[
+                                {"provider": "groq", "model": f"m{index}"}
+                                for index in range(1, 21)
+                            ],
+                            {
+                                "provider": "synthetic",
+                                "model": "hf:deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                            },
+                        ],
+                    )
+                },
+                "quality_db_path": os.path.join(tmpdir, "quality.db"),
+                "provider_api_keys": {"groq": "k-groq", "synthetic": "k"},
+            }
+        )
+        for index in range(1, 21):
+            manager._cooldowns.cooldown("groq", f"m{index}", 600.0)
+        manager._cooldowns.cooldown(
+            "synthetic", "hf:deepseek-ai/DeepSeek-V4.1-Flash-1017", 600.0
+        )
+
+        with caplog.at_level(logging.INFO, logger="tusker_gateway.pools"):
+            manager.select("test")
+
+    diagnostics = "\n".join(record.getMessage() for record in caplog.records)
+    assert "synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017=" in diagnostics
+    assert "omitted=" in diagnostics
 
 
 def test_caller_model_policy_filters_concrete_pool_candidates():

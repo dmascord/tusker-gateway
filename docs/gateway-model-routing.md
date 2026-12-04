@@ -282,6 +282,33 @@ fallback attempts, recovery probes, and session-sticky re-selection.
    models are preferred within their quality band.
 4. **Pick the top-ranked candidate** and remember it for the session.
 
+### Selection diagnostics
+
+Each selection emits two bounded INFO lines on the `tusker_gateway.pools`
+logger, so an operator can see *why* a route was or was not chosen without
+inferring it from aggregate usage:
+
+- `pool '<pool>' selection diagnostics ... filters=<counts> excluded=<route>=<reason>`
+  names every configured route that was filtered out and the first check it
+  failed (for example `alibaba/deepseek-v4.1-flash=cooldown` or
+  `synthetic/hf:deepseek-ai/DeepSeek-V4.1-Flash-1017=tool_qualification`).
+- `pool '<pool>' selected=<provider>/<model> score=<n> tier_size=<n> tier=<routes> ranked=<...>`
+  names the winner, its score, the tier it was chosen from, and the ranked
+  candidates behind it.
+
+Only provider/model names are logged — no request content. The excluded-route
+list is truncated to 12 entries and the ranked list to 8, and the line reports
+how many entries were omitted (`omitted=<n>`). Routes naming commonly-asked
+model families (`deepseek`, `glm-5.3-flash`) are listed first, so a truncated
+line still names the route an operator was asking about.
+
+All three selection paths are covered: a normal ranked selection, a
+session-sticky reuse (logged as `score=sticky`, because the sticky path
+returns before the candidate filter loop), and the no-quality-evidence
+fallback. Set `TUSKER_SELECTION_LOG=false` to silence the lines.
+The diagnostics exist because a preferred model being absent from the
+served set was otherwise indistinguishable from it simply ranking lower.
+
 ### LLM Stats rank preference
 
 The gateway periodically syncs capability rankings from

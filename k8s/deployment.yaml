@@ -532,6 +532,11 @@ spec:
           value: 'auto'
         - name: TUSKER_TOOL_DIAGNOSTICS
           value: 'true'
+        # Pool-selection diagnostics: two bounded INFO lines per selection
+        # naming the winning route, its tier, and why each other configured
+        # route was filtered out. Set to 'false' to silence them.
+        - name: TUSKER_SELECTION_LOG
+          value: 'true'
         - name: TUSKER_MODEL_CAPABILITY_DB_PATH
           # Keep a fresh evidence store after the prior RWX index corruption;
           # the old file remains untouched for offline forensic recovery.

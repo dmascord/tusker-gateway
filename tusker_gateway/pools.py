@@ -140,6 +140,23 @@ def is_router_model(model: str) -> bool:
     slug = str(model).strip().lower()
     return slug in _ROUTER_MODEL_SLUGS or slug.startswith("kilo-auto/")
 
+
+
+# Model families an operator most often asks about when a route is missing.
+# Their exclusion reasons are listed first in the selection diagnostics so
+# the truncated output still names the route the question was about.
+_WATCHED_ROUTE_PATTERNS: tuple[str, ...] = (
+    "deepseek",
+    "glm-5.3-flash",
+)
+
+
+def _is_watched_route(route: str) -> bool:
+    """Whether a route names a model family the diagnostics must name first."""
+    lowered = str(route or "").lower()
+    return any(pattern in lowered for pattern in _WATCHED_ROUTE_PATTERNS)
+
+
 _LANGUAGE_RESTRICTED_MODELS: frozenset[tuple[str, str]] = frozenset({
     # allam-2-7b is an Arabic-first model from SDAIA. It serves Arabic
     # prompts well but returns empty content on English prompts (verified
@@ -1853,6 +1870,15 @@ class PoolManager:
                         if not heavyweight_ok and s.heavyweight:
                             self._drop_stickiness(key)
                             break
+                        # The sticky path returns before the filter loop, so
+                        # it never reaches the outcome diagnostics. Log it
+                        # here, otherwise a sticky session is invisible and
+                        # the pool looks like it re-ranked every request.
+                        self._log_sticky_selection(
+                            pool_name=pool_name,
+                            selection_context=selection_context,
+                            result=prev,
+                        )
                         return prev
         # 2. Filter candidates by context window, cooldown, and request-level exclusions
         candidates: list[ModelSpec] = []
@@ -1884,6 +1910,17 @@ class PoolManager:
             "llm_stats_rank": 0,
             "payload_size": 0,
         }
+        # Per-route exclusion reasons, not just counts. The counts answer
+        # "how many routes were filtered"; this answers "why was *this*
+        # route not considered", which is the question an operator asks when
+        # a preferred model is not being served. The first reason wins
+        # because a route leaves the candidate set at the first failed
+        # check, and later checks would be misleading for it.
+        excluded_reasons: dict[str, str] = {}
+
+        def _exclude(spec: ModelSpec, count_key: str, reason: str) -> None:
+            filter_counts[count_key] += 1
+            excluded_reasons.setdefault(f"{spec.provider}/{spec.model}", reason)
         filtered_zdr_models: list[str] = []
         filtered_context_models: list[str] = []
         context_only_windows: list[int] = []
@@ -1891,30 +1928,30 @@ class PoolManager:
         filtered_payload_models: list[str] = []
         for s in specs:
             if self._model_is_blacklisted_fast(s.provider, s.model):
-                filter_counts["blacklisted_model"] += 1
+                _exclude(s, "blacklisted_model", "blacklisted")
                 continue
             if self._llm_stats_excludes(s.model):
-                filter_counts["llm_stats_rank"] += 1
+                _exclude(s, "llm_stats_rank", "llm_stats_excluded")
                 if len(filtered_rank_models) < 12:
                     filtered_rank_models.append(f"{s.provider}/{s.model}")
                 continue
             if (s.provider, s.model) in excluded:
-                filter_counts["request_excluded"] += 1
+                _exclude(s, "request_excluded", "request_excluded")
                 continue
             # Skip providers that are not in the registry — avoids ProviderError cascade
             if s.provider not in self._providers:
-                filter_counts["unregistered_provider"] += 1
+                _exclude(s, "unregistered_provider", "unregistered_provider")
                 continue
             if (s.provider, s.model) in catalog_unavailable:
-                filter_counts["catalog_unavailable"] += 1
+                _exclude(s, "catalog_unavailable", "catalog_unavailable")
                 continue
             if not is_general_chat_model(s.provider, s.model):
-                filter_counts["special_purpose"] += 1
+                _exclude(s, "special_purpose", "not_general_chat")
                 filtered_special_models.append(f"{s.provider}/{s.model}")
                 continue
             pool_config = self.pools.get(pool_name)
             if pool_config and pool_config.zdr and not s.zdr_ok:
-                filter_counts["zdr_policy"] += 1
+                _exclude(s, "zdr_policy", "provider_not_zdr")
                 if len(filtered_zdr_models) < 12:
                     filtered_zdr_models.append(f"{s.provider}/{s.model}")
                 continue
@@ -1922,7 +1959,7 @@ class PoolManager:
                 s,
                 privacy_records.get(_capability_route_key(s.provider, s.model)),
             ):
-                filter_counts["privacy_evidence"] += 1
+                _exclude(s, "privacy_evidence", "privacy_evidence")
                 if len(filtered_zdr_models) < 12:
                     filtered_zdr_models.append(f"{s.provider}/{s.model}:privacy_evidence")
                 continue
@@ -1932,7 +1969,7 @@ class PoolManager:
             if pool_config and pool_config.zdr:
                 _plan = self._value_plans.get(s.provider)
                 if _plan is not None and _plan.trains_on_data:
-                    filter_counts["zdr_policy"] += 1
+                    _exclude(s, "zdr_policy", "trains_on_data")
                     if len(filtered_zdr_models) < 12:
                         filtered_zdr_models.append(
                             f"{s.provider}/{s.model}:trains_on_data"
@@ -1944,14 +1981,14 @@ class PoolManager:
             if payload_bytes > 0 and payload_ceiling_of is not None:
                 ceiling = payload_ceiling_of(s.provider, s.model)
                 if ceiling is not None and ceiling < payload_bytes:
-                    filter_counts["payload_size"] += 1
+                    _exclude(s, "payload_size", "payload_ceiling")
                     if len(filtered_payload_models) < 12:
                         filtered_payload_models.append(
                             f"{s.provider}/{s.model}:{ceiling}"
                         )
                     continue
             if not heavyweight_ok and s.heavyweight:
-                filter_counts["heavyweight"] += 1
+                _exclude(s, "heavyweight", "heavyweight")
                 continue
             modalities, tool_support = self._model_capabilities(
                 s, capability_cache, model_capability_records
@@ -1962,7 +1999,7 @@ class PoolManager:
                 modalities,
                 model_capability_records,
             ):
-                filter_counts["input_modalities"] += 1
+                _exclude(s, "input_modalities", "input_modalities")
                 filtered_modality_models.append(f"{s.provider}/{s.model}")
                 continue
             if requires_image_tools and "image" in required_modalities:
@@ -1970,13 +2007,13 @@ class PoolManager:
                     _capability_route_key(s.provider, s.model)
                 )
                 if not self._image_tools_evidence_allows(s, composite_record):
-                    filter_counts["image_tools"] += 1
+                    _exclude(s, "image_tools", "image_tools_evidence")
                     filtered_composite_models.append(f"{s.provider}/{s.model}")
                     continue
             if requires_tools and tool_support is False and not (
                 allow_tool_compatibility_fallback and not s.auto_discovered
             ):
-                filter_counts["advertised_tools"] += 1
+                _exclude(s, "advertised_tools", "advertised_tools_unsupported")
                 filtered_tool_models.append(f"{s.provider}/{s.model}")
                 continue
             if (requires_tools or qualification_required) and not self._tool_capability_allowed(
@@ -1987,7 +2024,7 @@ class PoolManager:
                 allow_structured_tool_fallback=allow_structured_tool_fallback,
                 allow_tool_compatibility_fallback=allow_tool_compatibility_fallback,
             ):
-                filter_counts["behavioral_tools"] += 1
+                _exclude(s, "behavioral_tools", "tool_qualification")
                 filtered_tool_capability_models.append(f"{s.provider}/{s.model}")
                 continue
             if (
@@ -1996,7 +2033,7 @@ class PoolManager:
                     s, model_capability_records
                 ) == "unsupported"
             ):
-                filter_counts["structured_output"] += 1
+                _exclude(s, "structured_output", "structured_output_unsupported")
                 filtered_structured_models.append(f"{s.provider}/{s.model}")
                 continue
             cooldown_active = (
@@ -2005,14 +2042,18 @@ class PoolManager:
                 else self._cooldowns.is_cooldown(s.provider, s.model)
             )
             if cooldown_active or is_permanently_failed(s.provider, s.model):
-                filter_counts["cooldown"] += 1
+                _exclude(
+                    s,
+                    "cooldown",
+                    "permanent_failure" if is_permanently_failed(s.provider, s.model) else "cooldown",
+                )
                 if len(filtered_cooldown_models) < 12:
                     filtered_cooldown_models.append(f"{s.provider}/{s.model}")
                 continue
             # ZDR: operator exclusions remain an additional deny-list.
             if pool_config and pool_config.zdr:
                 if s.provider in self.config.get("excluded_providers", []):
-                    filter_counts["zdr_policy"] += 1
+                    _exclude(s, "zdr_policy", "provider_excluded")
                     if len(filtered_zdr_models) < 12:
                         filtered_zdr_models.append(f"{s.provider}/{s.model}")
                     continue
@@ -2037,7 +2078,7 @@ class PoolManager:
                     context_tokens * context_safety_factor(s.provider, s.model)
                 )
             if required > 0 and window is not None and window < required:
-                filter_counts["context_window"] += 1
+                _exclude(s, "context_window", "context_window")
                 context_only_windows.append(window)
                 if required > widest_required_context:
                     widest_required_context = required
@@ -2045,6 +2086,19 @@ class PoolManager:
                     filtered_context_models.append(f"{s.provider}/{s.model}:{window}")
                 continue
             candidates.append(s)
+
+        # Selection diagnostics: why the chosen route won, and why every
+        # other configured route did not. Without this an operator can only
+        # infer the decision from aggregate usage, which cannot separate
+        # "route was filtered" from "route ranked lower and lost the
+        # tie-break". Bounded to keep the log line readable and cheap.
+        self._log_selection_diagnostics(
+            pool_name=pool_name,
+            selection_context=selection_context,
+            excluded_reasons=excluded_reasons,
+            filter_counts=filter_counts,
+            eligible=len(candidates),
+        )
 
         if requires_tools and filtered_tool_models:
             logger.info(
@@ -2277,6 +2331,14 @@ class PoolManager:
         if not quality_list:
             # Fallback: pick first candidate
             result = (candidates[0].provider, candidates[0].model)
+            self._log_selection_outcome(
+                pool_name=pool_name,
+                selection_context=selection_context,
+                result=result,
+                quality_list=[],
+                tier_candidates=[candidates[0]],
+                filter_counts=filter_counts,
+            )
             if session_id:
                 key = (session_id, pool_name)
                 self._remember_stickiness(key, result)
@@ -2323,12 +2385,165 @@ class PoolManager:
             
             result = (selected.provider, selected.model)
 
+        self._log_selection_outcome(
+            pool_name=pool_name,
+            selection_context=selection_context,
+            result=result,
+            quality_list=quality_list,
+            tier_candidates=tier_candidates,
+            excluded_reasons=excluded_reasons,
+            filter_counts=filter_counts,
+        )
+
         if session_id:
             key = (session_id, pool_name)
             with self._selection_lock:
                 self._remember_stickiness(key, result)
         return result
 
+    _SELECTION_LOG_MAX_EXCLUDED = 12
+    _SELECTION_LOG_MAX_RANKED = 8
+
+    @staticmethod
+    def _selection_logging_enabled() -> bool:
+        """Whether pool-selection diagnostics are emitted.
+
+        Two bounded INFO lines per selection is cheap at the gateway's
+        request volume, but an operator can turn them off when the log
+        pipeline is the bottleneck. Default on: the diagnostics exist
+        because selection outcomes are otherwise unobservable.
+        """
+        return os.environ.get("TUSKER_SELECTION_LOG", "1").strip().lower() not in {
+            "0",
+            "false",
+            "no",
+            "off",
+            "disabled",
+        }
+
+    def _log_selection_diagnostics(
+        self,
+        *,
+        pool_name: str,
+        selection_context: str | None,
+        excluded_reasons: dict[str, str],
+        filter_counts: dict[str, int],
+        eligible: int,
+    ) -> None:
+        """Emit one bounded INFO line describing candidate filtering.
+
+        Emitted even when the selection succeeds: the question an operator
+        asks ("why was DeepSeek not chosen?") is about routes filtered out of
+        a successful selection just as often as about an empty pool. Reasons
+        are per-route and bounded; the full breakdown stays in the filter
+        counts. Never logged content: only provider/model names, which the
+        access log already carries.
+        """
+        if not self._selection_logging_enabled():
+            return
+        filters = ",".join(
+            f"{name}={count}"
+            for name, count in filter_counts.items()
+            if count
+        ) or "none"
+        # Route names are truncated, so the routes an operator is most
+        # likely asking about must not be the ones dropped by the cut.
+        # Watched model families are listed first, then the rest
+        # alphabetically. The winner is not known yet at this point: the
+        # diagnostics are emitted right after the candidate filter loop.
+        priority = sorted(
+            route for route in excluded_reasons if _is_watched_route(route)
+        )
+        others = sorted(
+            route for route in excluded_reasons if route not in priority
+        )
+        ordered = priority + others
+        shown = ordered[: self._SELECTION_LOG_MAX_EXCLUDED]
+        reasons = ",".join(
+            f"{route}={excluded_reasons[route]}" for route in shown
+        ) or "none"
+        omitted = len(ordered) - len(shown)
+        logger.info(
+            "pool '%s' selection diagnostics context=%s configured_excluded=%d "
+            "eligible=%d filters=%s excluded=%s omitted=%d",
+            pool_name,
+            selection_context or "request",
+            len(excluded_reasons),
+            eligible,
+            filters,
+            reasons,
+            omitted,
+        )
+
+    def _log_sticky_selection(
+        self,
+        *,
+        pool_name: str,
+        selection_context: str | None,
+        result: tuple[str, str],
+    ) -> None:
+        """Emit one bounded INFO line for a session-sticky selection.
+
+        The sticky path returns before the candidate filter loop, so it
+        never produces the full diagnostics. Without this line a sticky
+        session is indistinguishable from a pool that simply kept ranking
+        the same route first.
+        """
+        if not self._selection_logging_enabled():
+            return
+        logger.info(
+            "pool '%s' selected=%s/%s score=sticky tier_size=1 tier=%s/%s "
+            "ranked=sticky filters=none context=%s",
+            pool_name,
+            result[0],
+            result[1],
+            result[0],
+            result[1],
+            selection_context or "request",
+        )
+
+    def _log_selection_outcome(
+        self,
+        *,
+        pool_name: str,
+        selection_context: str | None,
+        result: tuple[str, str],
+        quality_list: list[tuple[str, str, float]],
+        tier_candidates: list[ModelSpec],
+        excluded_reasons: dict[str, str] | None = None,
+        filter_counts: dict[str, int],
+    ) -> None:
+        """Emit one bounded INFO line for the winning route and its tier."""
+        if not self._selection_logging_enabled():
+            return
+        top_score = quality_list[0][2] if quality_list else None
+        ranked = ",".join(
+            f"{provider}/{model}:{score:.2f}"
+            for provider, model, score in quality_list[
+                : self._SELECTION_LOG_MAX_RANKED
+            ]
+        ) or "none"
+        tier = ",".join(
+            f"{spec.provider}/{spec.model}" for spec in tier_candidates
+        ) or "none"
+        filters = ",".join(
+            f"{name}={count}"
+            for name, count in filter_counts.items()
+            if count
+        ) or "none"
+        logger.info(
+            "pool '%s' selected=%s/%s score=%s tier_size=%d tier=%s "
+            "ranked=%s filters=%s context=%s",
+            pool_name,
+            result[0],
+            result[1],
+            f"{top_score:.2f}" if top_score is not None else "n/a",
+            len(tier_candidates),
+            tier[:512],
+            ranked,
+            filters,
+            selection_context or "request",
+        )
     _STATUS_CACHE_TTL_SECS = 10.0
 
     def status(self) -> dict[str, Any]:
