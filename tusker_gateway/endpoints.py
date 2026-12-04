@@ -5640,7 +5640,11 @@ async def _call_with_pool_fallback(
                         request_id=request_id,
                     ),
                     conversation_id=conversation_id,
-                    caller_fingerprint=request.get("_caller_fingerprint"),
+                    caller_fingerprint=(
+                        request.get("_caller_fingerprint")
+                        if hasattr(request, "get")
+                        else None
+                    ),
                     metrics_registry=metrics_registry,
                     request_id=request_id,
                     pool=pool_name,
@@ -6156,7 +6160,11 @@ async def _call_with_pool_fallback(
                         request_id=request_id,
                     ),
                     conversation_id=conversation_id,
-                    caller_fingerprint=request.get("_caller_fingerprint"),
+                    caller_fingerprint=(
+                        request.get("_caller_fingerprint")
+                        if hasattr(request, "get")
+                        else None
+                    ),
                     metrics_registry=metrics_registry,
                     request_id=request_id,
                     pool=pool_name,
