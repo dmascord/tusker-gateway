@@ -1125,6 +1125,58 @@ async def test_chat_codex_account_quota_does_not_cool_model_route():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("status_code", "quality_failure_expected"),
+    [(429, False), (502, True)],
+)
+async def test_stream_http_error_penalizes_quality_only_outside_429(
+    mock_http, quality_db, tmp_path, status_code, quality_failure_expected,
+):
+    """Rate limits don't score the model; ordinary upstream failures still do."""
+    class RecordingQuality:
+        def __init__(self):
+            self.records = []
+
+        async def record(self, provider, model, success, latency_ms):
+            self.records.append((provider, model, success, latency_ms))
+
+    response = MagicMock()
+    response.status = 200
+    response.url = "https://upstream.example/v1/chat/completions"
+    response.content = _AsyncChunks([
+        (
+            f'data: {{"error":{{"statusCode":{status_code},'
+            f'"message":"upstream status {status_code}"}}}}\n\n'
+        ).encode(),
+    ])
+    response.release = MagicMock()
+    mock_http.request = AsyncMock(return_value=response)
+    config = _base_config(quality_db_path=str(tmp_path / "quality.db"))
+    client = PassthroughClient(config, quality_db, mock_http)
+    recording_quality = RecordingQuality()
+    client._quality = recording_quality
+
+    with pytest.raises(ProviderError) as caught:
+        await client.chat(
+            "synthetic",
+            "hf:deepseek-ai/DeepSeek-V4.1-Flash-1017",
+            [{"role": "user", "content": "hello"}],
+            stream=True,
+        )
+
+    assert caught.value.upstream_status == status_code
+    assert bool(recording_quality.records) is quality_failure_expected
+    if quality_failure_expected:
+        assert recording_quality.records[0][:3] == (
+            "synthetic", "hf:deepseek-ai/DeepSeek-V4.1-Flash-1017", False
+        )
+    totals = client._usage.status()["totals"]
+    assert totals["requests"] == 1
+    assert totals["failures"] == 1
+    assert response.release.called
+
+
+@pytest.mark.asyncio
 async def test_passthrough_client_reuses_shared_rotator(mock_http, quality_db):
     """Short-lived request clients must share the app-level credential cursor."""
     from tusker_gateway.passthrough import CodexTokenRotator
