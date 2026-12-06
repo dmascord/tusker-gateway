@@ -586,6 +586,16 @@ def _stream_frame_is_failure(frame: bytes) -> str | None:
     return event_type if event_type in {"response.failed", "response.incomplete"} else None
 
 
+def _is_rate_limit_failure(exc: BaseException) -> bool:
+    """Whether an upstream error is a quota/rate-limit availability signal."""
+    if isinstance(exc, RateLimitError):
+        return True
+    try:
+        return int(getattr(exc, "upstream_status", None)) == 429
+    except (TypeError, ValueError):
+        return False
+
+
 def _upstream_failure_cooldown_seconds(exc: BaseException) -> float | None:
     """Return a model cooldown for retryable or quota-gated stream failures."""
     status = getattr(exc, "upstream_status", None)
@@ -2496,10 +2506,16 @@ class PassthroughClient:
         exc: BaseException,
         started: float,
     ) -> None:
-        """Record a stream setup failure and cool down the bad candidate."""
-        latency_ms = (time.monotonic() - started) * 1000
-        await self._record_quality(provider, model, False, latency_ms)
+        """Record a stream setup failure and cool down the bad candidate.
 
+        A rate-limit response is an availability signal about the provider
+        account, not evidence about the model, so it is recorded in the usage
+        ledger and the cooldown tracker only. Every other failure still
+        lowers the learned quality score.
+        """
+        latency_ms = (time.monotonic() - started) * 1000
+        if not _is_rate_limit_failure(exc):
+            await self._record_quality(provider, model, False, latency_ms)
         body = getattr(exc, "upstream_body", None) or str(exc)
         capacity_group = _quarantine_capacity_failure(self._config, provider, model, exc)
         self._record_usage(
@@ -2903,7 +2919,8 @@ class PassthroughClient:
             raise
         except Exception as exc:
             latency_ms = (time.monotonic() - start) * 1000
-            await self._record_quality(provider, model, False, latency_ms)
+            if not _is_rate_limit_failure(exc):
+                await self._record_quality(provider, model, False, latency_ms)
             _quarantine_capacity_failure(self._config, provider, model, exc)
             self._record_usage(
                 provider,

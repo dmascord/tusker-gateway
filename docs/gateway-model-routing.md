@@ -280,6 +280,16 @@ fallback attempts, recovery probes, and session-sticky re-selection.
    Stats rank receive an additional score bonus (see
    [LLM Stats rank preference](#llm-stats-rank-preference)) so better-ranked
    models are preferred within their quality band.
+
+   A provider rate limit (HTTP 429) is an availability signal about the
+   upstream account, not evidence about the model, so it never lowers the
+   learned quality score: the attempt is still counted in the provider usage
+   ledger and still triggers the route cooldown, but no quality event is
+   written. Without this, a provider whose subscription quota is exhausted
+   sinks every one of its routes below healthy competitors and stays there
+   long after the quota recovers, because the rolling window still holds the
+   rate-limit failures. Every other upstream failure (5xx, timeouts, dropped
+   streams) still counts against the score.
 4. **Pick the top-ranked candidate** and remember it for the session.
 
 ### Selection diagnostics
