@@ -87,7 +87,8 @@ def _create_test_app(config=None):
             "_create_test_app requires explicitly configured API_KEYS; "
             "do not default to sk-secret-dev"
         )
-    app = web.Application(client_max_size=10 * 1024 * 1024)
+    max_body_mib = int(os.environ.get("TUSKER_GATEWAY_MAX_BODY_MIB", "16"))
+    app = web.Application(client_max_size=max_body_mib * 1024 * 1024)
     app["config"] = cfg
     app["http_session"] = None
 

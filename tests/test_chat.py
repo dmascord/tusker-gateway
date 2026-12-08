@@ -52,19 +52,30 @@ from tusker_gateway.quality import QualityDB
 from .conftest import HEADERS_AUTH, HEADERS_NO_AUTH
 
 @pytest.mark.asyncio
-async def test_oversized_chat_request_returns_413(client):
+async def test_oversized_chat_request_returns_413(monkeypatch):
     """An oversized client body is a 413, never a provider 502."""
-    response = await client.post(
-        "/v1/chat/completions",
-        headers=HEADERS_AUTH,
-        data=b'{"model":"hermes-privacy","messages":[{"role":"user","content":"'
-        + b"x" * (10 * 1024 * 1024)
-        + b'"}]}',
-    )
+    from aiohttp.test_utils import TestClient, TestServer
 
-    assert response.status == 413
-    body = await response.json()
-    assert body["error"]["code"] == "payload_too_large"
+    from .conftest import _create_test_app
+
+    monkeypatch.setenv("TUSKER_GATEWAY_MAX_BODY_MIB", "10")
+    app = _create_test_app()
+    client = TestClient(TestServer(app))
+    await client.start_server()
+    try:
+        response = await client.post(
+            "/v1/chat/completions",
+            headers=HEADERS_AUTH,
+            data=b'{"model":"hermes-privacy","messages":[{"role":"user","content":"'
+            + b"x" * (10 * 1024 * 1024)
+            + b'"}]}',
+        )
+
+        assert response.status == 413
+        body = await response.json()
+        assert body["error"]["code"] == "payload_too_large"
+    finally:
+        await client.close()
 
 
 
