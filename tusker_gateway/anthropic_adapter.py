@@ -36,6 +36,7 @@ from tusker_gateway.context_advisory import context_advisory_headers
 from tusker_gateway.errors import (
     BadRequestError,
     NoHealthyModelsError,
+    PayloadTooLargeError,
     ProviderRouteDisabledError,
     RateLimitError,
 )
@@ -950,7 +951,7 @@ async def anthropic_messages_handler(request: web.Request) -> web.Response | web
                 headers=_advisory_headers(openai_body, provider, target_model),
             )
 
-        except BadRequestError as exc:
+        except (BadRequestError, PayloadTooLargeError) as exc:
             status = exc.code or "bad_request"
             _emit(status)
             if stream_resp is not None:

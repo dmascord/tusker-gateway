@@ -21,6 +21,7 @@ from tusker_gateway.errors import (
     HighImpactApprovalRequiredError,
     InvalidToolCallArgumentsError,
     NoHealthyModelsError,
+    PayloadTooLargeError,
     ProviderCapacityError,
     ProviderEmptyStreamError,
     ProviderError,
@@ -47,7 +48,24 @@ from tusker_gateway.endpoints import (
 from tusker_gateway.config import PoolConfig
 from tusker_gateway.pools import PoolManager
 from tusker_gateway.quality import QualityDB
+
 from .conftest import HEADERS_AUTH, HEADERS_NO_AUTH
+
+@pytest.mark.asyncio
+async def test_oversized_chat_request_returns_413(client):
+    """An oversized client body is a 413, never a provider 502."""
+    response = await client.post(
+        "/v1/chat/completions",
+        headers=HEADERS_AUTH,
+        data=b'{"model":"hermes-privacy","messages":[{"role":"user","content":"'
+        + b"x" * (10 * 1024 * 1024)
+        + b'"}]}',
+    )
+
+    assert response.status == 413
+    body = await response.json()
+    assert body["error"]["code"] == "payload_too_large"
+
 
 
 class _FakeSemanticCache:

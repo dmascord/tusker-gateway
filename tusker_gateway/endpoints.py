@@ -8821,7 +8821,7 @@ async def chat_completions_handler(request: web.Request) -> web.Response | web.S
                     body, tools, provider, target_model, request_prompt_estimate
                 ),
             )
-        except BadRequestError as exc:
+        except (BadRequestError, PayloadTooLargeError) as exc:
             status = exc.code or "bad_request"
             if stream_resp is not None and stream_stop is not None and stream_hb_task is not None:
                 stream_stop.set()
@@ -9396,7 +9396,7 @@ async def _responses_handler_impl(request: web.Request) -> web.Response | web.St
             "streaming Responses output is not supported by this compatibility endpoint",
             code="unsupported_streaming",
         )
-    except BadRequestError as exc:
+    except (BadRequestError, PayloadTooLargeError) as exc:
         if stream_resp is not None:
             await _write_stream_failure(exc.message, exc.code)
             return stream_resp
