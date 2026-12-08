@@ -104,7 +104,14 @@ def create_app() -> web.Application:
     )
     log = logging.getLogger("tusker_gateway.app")
 
-    app = web.Application(client_max_size=10 * 1024 * 1024)
+    # Client request bodies can carry base64 images from tool results: three
+    # ~4.6 MiB images reached ~14 MiB and were rejected by the 10 MiB cap
+    # (req_e46dbc2861aa63e1). The cap is explicit and configurable, matching
+    # the worker's own limit (TUSKER_WORKER_MAX_BODY_MIB, default 16 MiB), so
+    # the gateway does not reject a turn the worker would have accepted.
+    max_body_mib = int(os.environ.get("TUSKER_GATEWAY_MAX_BODY_MIB", "16"))
+    max_body = max_body_mib * 1024 * 1024
+    app = web.Application(client_max_size=max_body)
     app["config"] = load_config()
     # DB-backed config store (opt-in). When enabled, provides runtime_config
     # and identity_config that can override static config on generation change.
