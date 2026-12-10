@@ -1052,6 +1052,84 @@ async def test_rotator_adopts_store_credential_while_refresh_cooldown_active(
     assert 0 not in rotator._refresh_failed_until
 
 
+@pytest.mark.asyncio
+async def test_empty_pool_hydrates_from_the_store():
+    """An empty rotator must read the store, not answer 503 forever.
+
+    Rotators are built from ``app["config"]`` before the database snapshot is
+    applied, so a pool kept only in the config store starts empty. Only a
+    config *generation change* rebuilds it, and a steady database never
+    produces one, so without hydration the empty-pool guard answers ``503 no
+    usable OAuth credential`` for the life of the pod.
+    """
+    from tusker_gateway.passthrough import CodexTokenRotator
+
+    live = {
+        "label": "codex-1",
+        "account_user_id": "user-1",
+        "access_token": "live-access",
+        "refresh_token": "live-refresh",
+        "expires_at_ms": int((time.time() + 604800) * 1000),
+    }
+    rotator = CodexTokenRotator(
+        [],
+        http_client=object(),
+        provider="openai-codex",
+        load_credentials=lambda _provider: [dict(live)],
+    )
+
+    assert rotator.hydrate_needed() is True
+    # The pre-hydration state is exactly what the request path rejected on.
+    assert rotator.has_available_credential("gpt-6-luna") is False
+
+    assert await rotator.hydrate_from_store() is True
+    assert rotator.size == 1
+    assert rotator.has_available_credential("gpt-6-luna") is True
+    # Once loaded, no further store reads are needed.
+    assert rotator.hydrate_needed() is False
+
+
+@pytest.mark.asyncio
+async def test_hydration_backs_off_when_the_store_is_empty():
+    """A genuinely empty store must not turn every request into a DB read."""
+    from tusker_gateway.passthrough import CodexTokenRotator
+
+    calls: list[str] = []
+
+    def loader(provider: str) -> list[dict[str, Any]]:
+        calls.append(provider)
+        return []
+
+    rotator = CodexTokenRotator(
+        [],
+        http_client=object(),
+        provider="openai-codex",
+        load_credentials=loader,
+    )
+
+    assert await rotator.hydrate_from_store() is False
+    assert rotator.hydrate_needed() is False
+    assert await rotator.hydrate_from_store() is False
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_hydration_leaves_copilot_pools_alone():
+    """Copilot authenticates from long-lived PATs, not rotating seats."""
+    from tusker_gateway.passthrough import CodexTokenRotator
+
+    rotator = CodexTokenRotator(
+        [],
+        http_client=object(),
+        provider="github-copilot",
+        load_credentials=lambda _provider: [{"token": "pat"}],
+    )
+
+    assert rotator.hydrate_needed() is False
+    assert await rotator.hydrate_from_store() is False
+    assert rotator.size == 0
+
+
 def test_has_available_credential_allows_adoption_during_refresh_cooldown():
     """A cooled-down expired seat stays selectable while a store is wired.
 

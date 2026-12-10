@@ -31,7 +31,7 @@ import os
 from pathlib import Path
 import threading
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Mapping
 
 logger = logging.getLogger(__name__)
 
@@ -89,6 +89,45 @@ def _route_key(value: str) -> str:
     """Normalize a route key; Ollama's implicit ``:latest`` tag is optional."""
     value = value.strip().lower()
     return value[: -len(":latest")] if value.endswith(":latest") else value
+
+
+def _untagged_model(model_key: str) -> str | None:
+    """Return the base name of an Ollama-style ``model:tag``, or ``None``.
+
+    Only the last colon segment can be a tag, and a segment holding ``/`` is a
+    namespace separator rather than a tag (``hf:org/model``), so that name is
+    left alone. Two *declared* tags never merge: ``qwen3:4b`` and ``qwen3:7b``
+    stay distinct routes because an exact match is always tried first.
+    """
+    base, sep, tag = model_key.rpartition(":")
+    if not sep or not base or "/" in tag:
+        return None
+    return base
+
+
+def _declared_route_key(
+    overrides: Mapping[str, Any], provider: str, model: str
+) -> str | None:
+    """Return the key in ``overrides`` that declares this route, if any.
+
+    Ollama re-publishes the same weights under derived tags, so an operator
+    who declared ``mlx-mac/shirdel-coder-9b-claude-fable-5`` kept a window that
+    stopped applying the moment the Mac advertised
+    ``shirdel-coder-9b-claude-fable-5:vision-20261102``. Falling back to the
+    untagged declaration matters more than a wrong number would: an *undeclared*
+    window is neither filtered in pool selection nor clamped in
+    ``fit_output_budget``, so a 265K-token privacy prompt was admitted onto a 9B
+    local route and pre-filled until the attempt timeout
+    (req_e17f69b05160bc5b, 2026-12-10).
+    """
+    exact = _route_key(f"{provider}/{model}")
+    if exact in overrides:
+        return exact
+    base = _untagged_model(_route_key(model))
+    if base is None:
+        return None
+    candidate = _route_key(f"{provider}/{base}")
+    return candidate if candidate in overrides else None
 
 
 # Conservative built-in windows for routes commonly left undeclared in env.
@@ -469,9 +508,9 @@ def declared_context_window(provider: str, model: str) -> int | None:
         return known
     overrides = _context_window_overrides()
     provider_key = _route_key(provider)
-    exact = overrides.get(_route_key(f"{provider}/{model}"))
-    if exact is not None:
-        return exact
+    declared = _declared_route_key(overrides, provider, model)
+    if declared is not None:
+        return overrides[declared]
     provider_default = overrides.get(provider_key)
     if provider_default is not None:
         return provider_default
@@ -625,9 +664,9 @@ def context_safety_factor(provider: str, model: str) -> float:
     factors = _context_safety_factors()
     if not factors:
         return 1.0
-    exact = factors.get(_route_key(f"{provider}/{model}"))
-    if exact is not None:
-        return exact
+    declared = _declared_route_key(factors, provider, model)
+    if declared is not None:
+        return factors[declared]
     return factors.get(_route_key(provider), 1.0)
 
 

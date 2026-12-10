@@ -1071,6 +1071,8 @@ class CodexTokenRotator:
     )
     # 24h default; the operator re-authenticates via the enrollment flow.
     _DEFAULT_PERMANENT_REFRESH_FAILURE_COOLDOWN_SECONDS = 86400.0
+    # Backoff before retrying an empty-pool hydration from the store.
+    _HYDRATION_RETRY_SECS = 60.0
 
     def __init__(
         self,
@@ -1115,6 +1117,9 @@ class CodexTokenRotator:
         # other healthy credentials in the same pool — ``get_token``
         # skips fingerprints whose cooldown is still active.
         self._credential_cooldowns: dict[str, float] = {}
+        # Earliest time a failed empty-pool hydration may be retried; keeps a
+        # genuinely empty store from turning every request into a DB read.
+        self._hydration_retry_at: float = 0.0
         # Some OAuth providers expose models differently per account. Keep
         # unsupported model decisions scoped to a stable credential identity,
         # never to the provider/model route globally.
@@ -1302,6 +1307,7 @@ class CodexTokenRotator:
         self._creds = list(credentials)
         self._index = min(self._index, max(len(self._creds) - 1, 0))
         self._refresh_failed_until.clear()
+        self._hydration_retry_at = 0.0
         self._credential_cooldowns = {
             key: expiry
             for key, expiry in self._credential_cooldowns.items()
@@ -1404,6 +1410,59 @@ class CodexTokenRotator:
             self._refresh_failed_until.pop(index, None)
             return True
         return False
+
+    def hydrate_needed(self) -> bool:
+        """Return whether this rotator is empty but has a store to read.
+
+        A rotator built before the database snapshot is applied starts empty
+        when the seats live only in the config store, and nothing re-reads it:
+        ``_rebuild_rotators`` only runs on a config *generation* change, and a
+        steady database never produces one. The empty-pool guard would then
+        answer 503 for every Codex request for the life of the pod even though
+        the store holds usable seats. Hydration is the recovery path.
+        """
+        if self._creds or self._load_credentials is None:
+            return False
+        if self._provider != "openai-codex":
+            # Copilot authenticates from long-lived PATs that are renewed
+            # out-of-band; hydrating them here would only mask config drift.
+            return False
+        return time.time() >= self._hydration_retry_at
+
+    async def hydrate_from_store(self) -> bool:
+        """Populate an empty pool from the credential store.
+
+        Runs off the event loop and is attempted at most once per
+        ``_HYDRATION_RETRY_SECS`` so a genuinely empty store cannot turn every
+        request into a database read.
+        """
+        if self._creds:
+            return True
+        if self._load_credentials is None or self._provider != "openai-codex":
+            return False
+        if time.time() < self._hydration_retry_at:
+            return False
+        try:
+            stored = await asyncio.to_thread(self._load_credentials, self._provider)
+        except Exception as exc:
+            self._hydration_retry_at = time.time() + self._HYDRATION_RETRY_SECS
+            logger.warning(
+                "oauth credential hydration failed provider=%s error=%s",
+                self._provider,
+                type(exc).__name__,
+            )
+            return False
+        creds = [cred for cred in (stored or []) if isinstance(cred, dict)]
+        if not creds:
+            self._hydration_retry_at = time.time() + self._HYDRATION_RETRY_SECS
+            return False
+        self.reload(creds)
+        logger.info(
+            "oauth credential pool hydrated from store provider=%s credentials=%d",
+            self._provider,
+            len(creds),
+        )
+        return True
 
     def has_available_credential(self, model: str | None = None) -> bool:
         """Return whether some credential could serve ``model`` right now.
@@ -3312,6 +3371,11 @@ class PassthroughClient:
         # model entitlement errors quarantine only that credential, then try
         # the next account. Generic throttling and unrelated errors re-raise.
         # At most ``rotator.size`` attempts prevents infinite loops.
+        # An empty pool with a wired store may simply never have been read:
+        # hydrate before the availability scan, or the guard below answers 503
+        # for the life of the pod while the database holds usable seats.
+        if rotator is not None and rotator.hydrate_needed():
+            await rotator.hydrate_from_store()
         max_attempts = max(rotator.size, 1) if rotator else 1
         last_exc: RateLimitError | None = None
         for attempt in range(max_attempts):

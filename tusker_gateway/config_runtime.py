@@ -183,9 +183,13 @@ class ConfigRuntime:
         try:
             await asyncio.to_thread(store.reload_now)
             generation = store.generation
-            self._generation = generation
             self._error = None
             self._apply(generation)
+            # Commit the generation only after a successful apply, matching the
+            # poll loop below: a failed apply must be retried on the next tick
+            # instead of leaving the gateway pinned on the environment fallback
+            # for the life of the pod.
+            self._generation = generation
             self._app["config_runtime_status"] = self.status()
             logger.info("initial config generation %s applied", generation)
             return True
