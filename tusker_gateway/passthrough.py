@@ -1013,15 +1013,32 @@ def _normalized_identity_value(value: Any) -> str:
 _OAUTH_NO_CREDENTIAL_LOG_WINDOW_SECS = 60.0
 _OAUTH_NO_CREDENTIAL_LOG_MAX_KEYS = 256
 _OAUTH_NO_CREDENTIAL_LOGGED_AT: dict[tuple[str, str], float] = {}
+# Calls folded into the next emitted warning, per provider/model. A suppressed
+# count is the difference between "one blip" and "184 attempts in twenty
+# minutes", and the rate-limited line used to hide exactly that during the
+# 2026-12-10 Codex outage.
+_OAUTH_NO_CREDENTIAL_SUPPRESSED: dict[tuple[str, str], int] = {}
 
 
-def _oauth_credentials_unavailable(provider: str, model: str) -> ProviderError:
+def _oauth_credentials_unavailable(
+    provider: str,
+    model: str,
+    *,
+    reason: str = "pool_empty_or_all_cooling",
+    retry_after_secs: float | None = None,
+    detail: str = "",
+) -> ProviderError:
     """Return the error for an OAuth route whose credential pool is unusable.
 
     ``upstream_status`` is 503 (not the 401 the upstream would have returned):
     the gateway never reached upstream, and a 5xx stays a transient failure for
     cooldown purposes instead of cooling the model down for the long
     credential/permanent window.
+
+    ``reason``/``detail`` name the actual state (empty pool, every seat
+    quarantined, every seat needing re-enrollment) and how long the pool
+    expects to stay that way. A single ``pool_empty_or_all_cooling`` bucket
+    made an hour-long outage look like a startup race.
     """
     key = (provider, model)
     now = time.time()
@@ -1029,19 +1046,31 @@ def _oauth_credentials_unavailable(provider: str, model: str) -> ProviderError:
     if now - last >= _OAUTH_NO_CREDENTIAL_LOG_WINDOW_SECS:
         if len(_OAUTH_NO_CREDENTIAL_LOGGED_AT) >= _OAUTH_NO_CREDENTIAL_LOG_MAX_KEYS:
             _OAUTH_NO_CREDENTIAL_LOGGED_AT.clear()
+            _OAUTH_NO_CREDENTIAL_SUPPRESSED.clear()
+        suppressed = _OAUTH_NO_CREDENTIAL_SUPPRESSED.pop(key, 0)
         _OAUTH_NO_CREDENTIAL_LOGGED_AT[key] = now
         logger.warning(
-            "oauth credential unavailable provider=%s model=%s "
-            "reason=pool_empty_or_all_cooling",
+            "oauth credential unavailable provider=%s model=%s reason=%s "
+            "retry_after_s=%s suppressed=%d%s",
             provider,
             model,
+            reason,
+            f"{retry_after_secs:.0f}" if retry_after_secs is not None else "-",
+            suppressed,
+            f" detail={detail}" if detail else "",
         )
+    else:
+        _OAUTH_NO_CREDENTIAL_SUPPRESSED[key] = _OAUTH_NO_CREDENTIAL_SUPPRESSED.get(key, 0) + 1
     exc = ProviderError(
         f"no usable OAuth credential for {provider}/{model}",
         code="oauth_credential_unavailable",
     )
     exc.upstream_status = 503
     exc.upstream_body = "no usable OAuth credential"
+    if retry_after_secs is not None and retry_after_secs > 0:
+        # Tell a client to wait for the pool instead of retrying into it; the
+        # 503 body alone reads as a gateway fault.
+        exc.headers = {"Retry-After": str(max(1, int(retry_after_secs)))}
     return exc
 
 
@@ -1073,6 +1102,9 @@ class CodexTokenRotator:
     _DEFAULT_PERMANENT_REFRESH_FAILURE_COOLDOWN_SECONDS = 86400.0
     # Backoff before retrying an empty-pool hydration from the store.
     _HYDRATION_RETRY_SECS = 60.0
+    # When every seat in the pool is quarantined, one seat is probed per
+    # interval instead of answering 503 until the longest cooldown expires.
+    _DEFAULT_POOL_PROBE_INTERVAL_SECONDS = 120.0
 
     def __init__(
         self,
@@ -1095,6 +1127,15 @@ class CodexTokenRotator:
         self._http = http_client  # aiohttp.ClientSession for OAuth calls
         self._provider = str(provider or "openai-codex").lower()
         self._refresh_failed_until: dict[int, float] = {}
+        # Why a seat is in ``_refresh_failed_until``: ``permanent`` means the
+        # refresh token itself was rejected (only re-enrollment recovers it),
+        # ``transient`` means the token endpoint was unavailable. The
+        # distinction is what turns a 503 into an actionable operator page.
+        self._refresh_failed_reason: dict[int, str] = {}
+        # Earliest time a fully quarantined pool may spend one request probing
+        # a seat. Without it a stale in-memory cooldown is an outage: nothing
+        # else re-reads it, so the pool stays "empty" until a pod restart.
+        self._pool_probe_at: float = 0.0
         # ``load_credentials(provider) -> list[dict] | None`` reads the stored
         # credential pool. With it, a rotator about to refresh first adopts a
         # credential another process already rotated, instead of replaying a
@@ -1307,7 +1348,9 @@ class CodexTokenRotator:
         self._creds = list(credentials)
         self._index = min(self._index, max(len(self._creds) - 1, 0))
         self._refresh_failed_until.clear()
+        self._refresh_failed_reason.clear()
         self._hydration_retry_at = 0.0
+        self._pool_probe_at = 0.0
         self._credential_cooldowns = {
             key: expiry
             for key, expiry in self._credential_cooldowns.items()
@@ -1350,6 +1393,11 @@ class CodexTokenRotator:
         self._credential_cooldowns[fingerprint] = expiry
         if identity:
             self._credential_cooldowns[f"identity:{identity}"] = expiry
+        # A quarantine this fresh must not be probed by the same request that
+        # just discovered it; the probe clock starts now.
+        self._pool_probe_at = max(
+            self._pool_probe_at, time.time() + self._pool_probe_interval_seconds()
+        )
         logger.info(
             "credential cooldown set provider=%s fingerprint=%s label=%s seconds=%.0f",
             self._provider,
@@ -1408,8 +1456,173 @@ class CodexTokenRotator:
             # otherwise a seat skipped for a permanent OAuth error stays
             # unusable for up to 24h after the operator fixed it.
             self._refresh_failed_until.pop(index, None)
+            self._refresh_failed_reason.pop(index, None)
             return True
         return False
+
+    @classmethod
+    def _pool_probe_interval_seconds(cls) -> float:
+        try:
+            return max(
+                5.0,
+                float(
+                    os.environ.get(
+                        "TUSKER_OAUTH_POOL_PROBE_INTERVAL_SECS",
+                        str(cls._DEFAULT_POOL_PROBE_INTERVAL_SECONDS),
+                    )
+                ),
+            )
+        except (TypeError, ValueError):
+            return cls._DEFAULT_POOL_PROBE_INTERVAL_SECONDS
+
+    def _quarantine_state(
+        self, idx: int, cred: dict[str, Any], token: str | None, now: float
+    ) -> tuple[str, float] | None:
+        """Return why this seat cannot serve right now, or None when it can.
+
+        Mirrors the skips ``_select_token`` performs. Pure by design: it never
+        evicts an expired cooldown or advances the probe clock, so the
+        availability predicate and the diagnostics agree with the selector.
+        """
+        if not token:
+            return ("credential_incomplete", now)
+        identity = self._credential_identity(cred, token)
+        for key in (f"identity:{identity}" if identity else None, self.fingerprint(token)):
+            expiry = self._credential_cooldowns.get(key) if key else None
+            if expiry is not None and expiry > now:
+                return ("credential_cooling", expiry)
+        if not self._is_expired(cred):
+            return None
+        if self._canary_skip_rotation(cred) or not self._refresh_enabled:
+            return ("rotation_disabled", now)
+        retry_at = self._refresh_failed_until.get(idx, 0.0)
+        if retry_at > now:
+            reason = (
+                "refresh_token_rejected"
+                if self._refresh_failed_reason.get(idx) == "permanent"
+                else "refresh_cooling"
+            )
+            return (reason, retry_at)
+        return ("credential_expired", now)
+
+    def _probe_target(self, model: str | None, now: float) -> tuple[int, str, float] | None:
+        """Return ``(index, reason, until)`` for the seat to probe next.
+
+        A seat with a live bearer is probed by sending that bearer. A seat
+        whose bearer already expired is only probeable while a refresh
+        cooldown is what blocks it *and* a credential store is wired: the
+        probe would re-run adoption, which is the only way a replaced or
+        re-enrolled credential reaches this process. Replaying a live
+        single-use refresh token just to test a quarantine is not done - that
+        is how a seat gets consumed upstream (``refresh_token_reused``).
+        """
+        best: tuple[float, int, str] | None = None
+        for idx, cred in enumerate(self._creds):
+            token = _creds_access_token(cred)
+            if not token:
+                continue
+            if model:
+                identity = self._credential_identity(cred, token)
+                if (identity, str(model).casefold()) in self._unsupported_models:
+                    continue
+            state = self._quarantine_state(idx, cred, token, now)
+            if state is None:
+                return None
+            reason, until = state
+            if self._is_expired(cred):
+                if reason not in ("refresh_cooling", "refresh_token_rejected"):
+                    continue
+                if self._load_credentials is None:
+                    # Nothing to adopt and nothing to send: fail fast.
+                    continue
+            candidate = (until, idx, reason)
+            if best is None or candidate[:2] < best[:2]:
+                best = candidate
+        if best is None:
+            return None
+        until, idx, reason = best
+        return (idx, reason, until)
+
+    def _probe_ready(self, model: str | None, now: float) -> bool:
+        """Return whether a probe may run now (interval elapsed, seat exists)."""
+        return now >= self._pool_probe_at and self._probe_target(model, now) is not None
+
+    def unavailable_reason(self, model: str | None = None) -> tuple[str, float | None, str]:
+        """Explain why the pool cannot serve ``model``.
+
+        Returns ``(reason, retry_after_secs, detail)`` for the 503 log. The
+        reasons are disjoint so an operator can tell a cold start from a
+        quota window from seats that need re-enrollment without reading code.
+        """
+        if not self._creds:
+            return ("pool_empty", None, "credentials=0")
+        now = time.time()
+        states: list[tuple[str, str, float]] = []
+        for idx, cred in enumerate(self._creds):
+            token = _creds_access_token(cred)
+            label = self._credential_label(cred, idx)
+            if model and token:
+                identity = self._credential_identity(cred, token)
+                if (identity, str(model).casefold()) in self._unsupported_models:
+                    states.append(("model_unsupported", label, now))
+                    continue
+            state = self._quarantine_state(idx, cred, token, now)
+            if state is None:
+                return (
+                    "credential_usable",
+                    None,
+                    f"credentials={len(self._creds)}",
+                )
+            reason, until = state
+            states.append((reason, label, until))
+        detail = " ".join(
+            f"{label}:{reason}({max(0.0, until - now):.0f}s)" for reason, label, until in states
+        )
+        reasons = {reason for reason, _label, _until in states}
+        if reasons == {"model_unsupported"}:
+            return ("all_credentials_model_unsupported", None, detail)
+        if reasons == {"refresh_token_rejected"}:
+            return ("all_credentials_need_reenrollment", None, detail)
+        earliest = max(0.0, min(until for _r, _l, until in states) - now)
+        return (
+            "all_credentials_cooling",
+            earliest if earliest > 0 else None,
+            detail,
+        )
+
+    def note_credential_success(self, token: str | None) -> None:
+        """Clear a seat's quarantine once the upstream accepted its bearer.
+
+        A cooldown is only a guess about the upstream's quota window; a
+        successful call disproves it. Without this a seat stayed quarantined
+        for the full window after it started working again, so a short quota
+        blip became an outage that only a pod restart cleared (2026-12-10).
+        """
+        fingerprint = self.fingerprint(token)
+        if not fingerprint:
+            return
+        for index, cred in enumerate(self._creds):
+            if self.fingerprint(_creds_access_token(cred)) != fingerprint:
+                continue
+            identity = self._credential_identity(cred, token)
+            cleared: list[str] = []
+            for key in (fingerprint, f"identity:{identity}" if identity else None):
+                if key and self._credential_cooldowns.pop(key, None) is not None:
+                    cleared.append("quota")
+            if self._refresh_failed_until.pop(index, None) is not None:
+                cleared.append("refresh")
+            self._refresh_failed_reason.pop(index, None)
+            if cleared:
+                logger.info(
+                    "oauth credential recovered provider=%s credential_index=%d/%d "
+                    "label=%s cleared=%s",
+                    self._provider,
+                    index + 1,
+                    len(self._creds),
+                    self._credential_label(cred, index),
+                    ",".join(cleared),
+                )
+            return
 
     def hydrate_needed(self) -> bool:
         """Return whether this rotator is empty but has a store to read.
@@ -1473,6 +1686,10 @@ class CodexTokenRotator:
         round-robin cursor. Callers use it to fail fast instead of sending an
         unauthenticated request that can only come back 401.
 
+        A fully quarantined pool is *available* while ``get_token`` may probe
+        one seat: a quarantine is a guess about the upstream's quota window,
+        and the alternative is a silent 503 until it expires.
+
         Synchronous by design: it never awaits, so under asyncio no other
         coroutine can interleave with the scan.
         """
@@ -1508,7 +1725,12 @@ class CodexTokenRotator:
                 ):
                     continue
             return True
-        return False
+        # Every seat is quarantined. Report available while the pool may probe
+        # one, so the request path spends one attempt learning whether the
+        # quarantine is stale instead of answering 503 for as long as the
+        # longest in-memory cooldown lasts - up to 24h for a rejected refresh
+        # token, days for a weekly quota window, with no other way out.
+        return self._probe_ready(model, now)
 
     @classmethod
     def _credential_identity(cls, cred: dict[str, Any], token: str | None = None) -> str:
@@ -1572,7 +1794,26 @@ class CodexTokenRotator:
     async def get_token(self, model: str | None = None) -> str | None:
         """Return the next usable token in round-robin order.
 
-        If the token is near expiry, attempts an automatic refresh.
+        If the token is near expiry, attempts an automatic refresh. When every
+        seat is quarantined the pool probes one instead of reporting an empty
+        pool.
+        """
+        token = await self._select_token(model)
+        if token is not None:
+            return token
+        return await self._select_token(model, probe=True)
+
+    async def _select_token(self, model: str | None = None, *, probe: bool = False) -> str | None:
+        """Select a token; ``probe`` may spend one attempt on a cooled seat.
+
+        A fully quarantined pool used to answer ``503`` for as long as its
+        longest in-memory cooldown lasted, and nothing ever re-probed it: the
+        only exits were an operator reset or a pod restart. On 2026-12-10 that
+        was 1h20m of ``pool_empty_or_all_cooling`` while all three seats held
+        valid bearers and the store had them. The probe spends at most one
+        request per ``TUSKER_OAUTH_POOL_PROBE_INTERVAL_SECS`` on the seat that
+        becomes available soonest, so a stale quarantine costs one upstream
+        call instead of an outage.
         """
         if not self._creds:
             return None
@@ -1580,8 +1821,28 @@ class CodexTokenRotator:
             count = len(self._creds)
             start = self._index % count
             now = time.time()
+            probe_idx: int | None = None
+            if probe:
+                target = self._probe_target(model, now)
+                if target is None or now < self._pool_probe_at:
+                    return None
+                probe_idx, probe_reason, probe_until = target
+                self._pool_probe_at = now + self._pool_probe_interval_seconds()
+                logger.info(
+                    "oauth pool probe provider=%s model=%s credential_index=%d/%d "
+                    "label=%s reason=%s cooldown_remaining_s=%.0f",
+                    self._provider,
+                    model,
+                    probe_idx + 1,
+                    count,
+                    self._credential_label(self._creds[probe_idx], probe_idx),
+                    probe_reason,
+                    max(0.0, probe_until - now),
+                )
             for offset in range(count):
                 idx = (start + offset) % count
+                if probe_idx is not None and idx != probe_idx:
+                    continue
                 cred = self._creds[idx]
                 token = _creds_access_token(cred)
                 label = self._credential_label(cred, idx)
@@ -1607,7 +1868,10 @@ class CodexTokenRotator:
                         fp,
                     )
                     continue
-                if self._credential_cooldown_active(cred, token):
+                if (
+                    self._credential_cooldown_active(cred, token)
+                    and probe_idx is None
+                ):
                     logger.debug(
                         "oauth rotator skip provider=%s credential_index=%d/%d "
                         "label=%s fingerprint=%s reason=credential_cooldown",
@@ -1618,6 +1882,11 @@ class CodexTokenRotator:
                         fp,
                     )
                     continue
+                # A probe of an expired seat must be allowed to run the
+                # refresh/adoption round trip, which the cooldown normally
+                # forbids: adoption is the only way a replaced credential
+                # reaches this process.
+                force_refresh = probe_idx is not None and idx == probe_idx
 
                 canary_skip = self._canary_skip_rotation(cred)
                 retry_at = self._refresh_failed_until.get(idx, 0.0)
@@ -1680,7 +1949,7 @@ class CodexTokenRotator:
                                     self._process_identity(),
                                 )
                                 continue
-                        elif not adopted_fresh and retry_at <= now:
+                        elif not adopted_fresh and (retry_at <= now or force_refresh):
                             # A still-cooling entry (up to 24h after a permanent
                             # OAuth error) must not consume the shared refresh token
                             # again; it waits for adoption above to recover it.
@@ -1700,15 +1969,26 @@ class CodexTokenRotator:
                             try:
                                 refreshed = await self._refresh_one(cred)
                             except Exception as exc:
+                                permanent = self._is_permanent_refresh_error(exc)
                                 self._refresh_failed_until[idx] = time.time() + (
                                     self._permanent_refresh_cooldown_seconds()
-                                    if self._is_permanent_refresh_error(exc)
+                                    if permanent
                                     else self._refresh_failure_cooldown_seconds()
+                                )
+                                self._refresh_failed_reason[idx] = (
+                                    "permanent" if permanent else "transient"
+                                )
+                                # Same rule as a quota quarantine: never probe
+                                # a failure this request just recorded.
+                                self._pool_probe_at = max(
+                                    self._pool_probe_at,
+                                    time.time() + self._pool_probe_interval_seconds(),
                                 )
                                 self._log_refresh_failure(idx, exc)
                             else:
                                 self._creds[idx] = refreshed
                                 self._refresh_failed_until.pop(idx, None)
+                                self._refresh_failed_reason.pop(idx, None)
                                 targets_label = await self._persist(pre_refresh, refreshed)
                                 token = _creds_access_token(refreshed)
                                 committed = any(
@@ -1747,11 +2027,12 @@ class CodexTokenRotator:
                     self._index = (idx + 1) % count
                     logger.info(
                         "oauth credential selected provider=%s credential_index=%d/%d "
-                        "label=%s rotation=round_robin",
+                        "label=%s rotation=%s",
                         self._provider,
                         idx + 1,
                         count,
                         label,
+                        "pool_probe" if probe_idx is not None else "round_robin",
                     )
                     return token
             return None
@@ -1779,6 +2060,7 @@ class CodexTokenRotator:
                     continue
                 cred["expires_at_ms"] = 1
                 self._refresh_failed_until.pop(index, None)
+                self._refresh_failed_reason.pop(index, None)
                 logger.info(
                     "oauth access token invalidated provider=%s credential_index=%d/%d fingerprint=%s reason=upstream_401",
                     self._provider,
@@ -3386,10 +3668,27 @@ class PassthroughClient:
             # which reports it with the more specific error.
             if (
                 rotator_is_credential_source
+                and last_exc is not None
+                and not rotator.has_available_credential(model)
+            ):
+                # This pool already answered 429 for this route. Keep that
+                # verdict - and its Retry-After - instead of downgrading it to
+                # a 503 that reads as a gateway fault: the client can back off
+                # on a 429, but retries a 503 straight back into the window.
+                raise last_exc
+            if (
+                rotator_is_credential_source
                 and not rotator.model_excluded_for_all_credentials(model)
                 and not rotator.has_available_credential(model)
             ):
-                raise _oauth_credentials_unavailable(provider, model)
+                reason, retry_after, detail = rotator.unavailable_reason(model)
+                raise _oauth_credentials_unavailable(
+                    provider,
+                    model,
+                    reason=reason,
+                    retry_after_secs=retry_after,
+                    detail=detail,
+                )
             # Rebuild headers so the strategy picks the next credential
             # from the rotator (the previous attempt's credential may be
             # quarantined by the time we get here).
@@ -3407,7 +3706,14 @@ class PassthroughClient:
                 # finds nothing newer, ``get_token`` returns None and the header
                 # build produces an unauthenticated request. Fail here instead
                 # of spending the attempt on an upstream 401.
-                raise _oauth_credentials_unavailable(provider, model)
+                reason, retry_after, detail = rotator.unavailable_reason(model)
+                raise _oauth_credentials_unavailable(
+                    provider,
+                    model,
+                    reason=reason,
+                    retry_after_secs=retry_after,
+                    detail=detail,
+                )
             if rotator is not None and rotator.model_excluded_for_all_credentials(model):
                 unsupported = ProviderError(
                     f"Codex model {model!r} is unsupported by all configured OAuth accounts",
@@ -3591,6 +3897,13 @@ class PassthroughClient:
                 success=True,
                 result=result,
             )
+            # A successful call disproves any quota quarantine still held for
+            # the seat that served it; leaving it armed keeps a recovered seat
+            # out of rotation for the rest of a window that has already reset.
+            if rotator is not None:
+                auth_value = str(headers.get("Authorization") or "")
+                if auth_value.lower().startswith("bearer "):
+                    rotator.note_credential_success(auth_value[7:])
             return result
         # All attempts exhausted (every credential returned quota 429).
         if last_exc is not None:

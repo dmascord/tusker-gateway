@@ -124,6 +124,10 @@ error.
 | D | `_declared_route_key()`: exact route first, then the untagged `model` key, so a re-published Ollama tag inherits the declaration. Two *declared* tags never merge, and a colon holding `/` (`hf:org/model`) is treated as a namespace, not a tag. Applied to both `declared_context_window` and `context_safety_factor`. | `context_limits.py` |
 | E | `CodexTokenRotator.hydrate_needed()` / `hydrate_from_store()`: an empty pool with a wired store re-reads the credentials before the availability scan, with a 60 s backoff so a genuinely empty store cannot turn every request into a database read | `passthrough.py` |
 | F | `ConfigRuntime.initialize()` commits `_generation` only after a successful `_apply`, so a failed rebuild is retried by the poll loop instead of pinning the pod on the environment fallback forever | `config_runtime.py` |
+| G | `CodexTokenRotator` pool probe: when every seat is quarantined, one seat is tried per `TUSKER_OAUTH_POOL_PROBE_INTERVAL_SECS` (default 120 s) instead of answering 503 until the longest cooldown expires | `passthrough.py` |
+| H | `note_credential_success()`: a call the upstream accepted clears that seat's quota and refresh quarantines | `passthrough.py` |
+| I | `unavailable_reason()`: the 503 log names the real state (`pool_empty`, `all_credentials_cooling`, `all_credentials_need_reenrollment`, …) plus the earliest retry, the per-seat detail and the number of calls the rate limiter folded into it; a 503 that is waiting on a window carries `Retry-After` | `passthrough.py` |
+| J | An exhausted-attempt pool that answered 429 now re-raises that 429 instead of downgrading it to a 503 | `passthrough.py` |
 
 D closes the class, not just today's tag: any future `model:tag`
 re-publication inherits the operator's declaration. Verified in-pod that
@@ -141,6 +145,61 @@ to a permanently dead Codex pool with no recovery (an empty pool is only
 rebuilt on a config *generation* change, and a steady database never
 produces one).
 
+## Follow-up: why the pool stayed dead for 1 h 20 m
+
+G–J exist because the earlier fix set could explain *how* the pool became
+unusable but not *why nothing brought it back*. Both Codex quarantines are
+in memory and nothing ever re-reads them:
+
+| Quarantine | Set by | Duration | Read by | Recovery |
+|---|---|---|---|---|
+| `_credential_cooldowns` (fingerprint + account identity) | an account-scoped 429 | parsed from the reset hint; hours to days for a weekly window | `get_token`, `has_available_credential` | none |
+| `_refresh_failed_until` (per index) | a failed refresh round trip | 60 s transient, **24 h** for `refresh_token_reused` / `invalid_grant` | `get_token` only while the bearer is near expiry | store adoption, but only while near expiry |
+
+The only exits were `POST /admin/codex/credentials/{label}/reset-cooldown`
+and a pod restart. That is why the 503s stopped the moment the pods rolled —
+not because the seats were fixed. Had the pool been trusted, the outage would
+have lasted as long as the longest quarantine, up to the multi-day quota
+window that produced the 429s in the first place.
+
+The evidence for "in-memory quarantine" over "server-side quota death" is
+indirect but one-directional: the database held three seats issued
+2026-12-07 that expire 2026-12-17, `model_events` shows successes right up to
+09:50:56Z and none after, no `cooldowns`/`provider_cooldowns`/
+`credential_model_exclusions` rows were written, and a fresh in-pod rotator
+built from the store reported all three usable. A cooldown that exists only
+in a process explains all of that at once.
+
+The diagnostics were the second half of the problem. One rate-limited line —
+`reason=pool_empty_or_all_cooling`, at most once per `(provider, model)` per
+60 s, with no counts — is indistinguishable from a cold start. Reproducing
+the incident needed a quiet-hour audit query and a log-buffer archaeology
+exercise that still could not recover 09:51.
+
+### Behaviour now
+
+* A fully quarantined pool is **attemptable**: one request per probe interval
+  goes to the seat that becomes available soonest, so a stale quarantine
+  costs one upstream call instead of an outage. The probe never replays a
+  rejected refresh token against a store-less pool, and never forwards an
+  expired bearer.
+* A successful call **clears** the quarantine it disproved, so a seat comes
+  back the moment the window actually resets rather than when the parsed
+  duration says it should.
+* A genuine quota window is now visible: `reason=all_credentials_cooling
+  retry_after_s=… detail=codex-01:credential_cooling(3120s) …`, and the 503
+  carries `Retry-After`.
+* Seats whose refresh tokens were rejected say
+  `reason=all_credentials_need_reenrollment`, which is the one state the
+  gateway cannot fix itself.
+* A pool that just answered 429 keeps that verdict for the client instead of
+  being relabelled 503, so clients back off for the real window.
+
+The probe interval is `TUSKER_OAUTH_POOL_PROBE_INTERVAL_SECS` (default 120 s,
+floor 5 s). It is the bound on how long a *false* quarantine can outlive the
+condition that caused it; it is deliberately not zero, because a real weekly
+quota would otherwise be re-probed on every request.
+
 ## Operational note
 
 A pod restart clears `_refresh_failed_until` — it is in-memory only. If the
@@ -149,7 +208,8 @@ rollout logs `oauth refresh failed ...` and the seats need
 re-enrollment (`docs/migrations/2026-08-21-codex-migration/`); if they are
 still live, `POST /admin/codex/credentials/{label}/reset-cooldown` is the
 targeted reset, and it clears the refresh-failure cooldown as well as the
-quota cooldown.
+quota cooldown. Since G–J the pool also re-probes itself, so neither a restart
+nor the reset endpoint is required to clear a stale quarantine.
 
 ## Secondary: the code pool is thin
 
