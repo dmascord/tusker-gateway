@@ -200,6 +200,51 @@ floor 5 s). It is the bound on how long a *false* quarantine can outlive the
 condition that caused it; it is deliberately not zero, because a real weekly
 quota would otherwise be re-probed on every request.
 
+### Follow-up 2 — the probe's cost, and a ranking that could not see it
+
+The probe shipped on 2026-12-10 `8b11f25` and met a *real* window the same
+night. A direct read of all three seats from inside the pod (one minimal
+`/responses` call each, no tokens printed) returned:
+
+| Seat | Result |
+|---|---|
+| `codex-01` | `429 usage_limit_reached plan=team window_min=10080 resets_at=2026-12-14 21:56Z` |
+| `codex-02` | `429 usage_limit_reached plan=team window_min=10080 resets_at=2026-12-14 21:43Z` |
+| `codex-03` | `429 usage_limit_reached plan=team window_min=10080 resets_at=2026-12-14 21:55Z` |
+
+Three accounts on one ChatGPT team plan, a 7-day window, all exhausted
+together — so **no Codex session had quota left**; the seats come back on
+12-14 around 21:43–21:56Z. The gateway's cooldowns matched those
+`resets_at` values to the minute, which is the good news: the absolute-reset
+parser was reading the body correctly, and the seat releases itself when the
+cooldown expires.
+
+Two things that follow from that measurement:
+
+* **A correct multi-day cooldown does not need probing every two minutes.**
+  The seat cannot recover before its own reset, so each probe was a wasted
+  upstream 429 plus a log line — one per probe interval, ~700 a day per pod
+  at the base cadence (measured: a probe every ~3 minutes on each replica).
+  `_probe_backoff_seconds()` now schedules the next probe at
+  `min(remaining / 8, 3600 s)` with the base interval as a floor: the weekly
+  window above is re-checked hourly (24 wasted calls a day instead of ~700),
+  while a 5-minute window keeps the 120 s cadence. The cap is
+  `TUSKER_OAUTH_POOL_PROBE_MAX_INTERVAL_SECS`, and it is also what bounds a
+  *wrongly parsed* multi-day cooldown — the 2026-12-10 failure class — to one
+  hour of recovery instead of never.
+
+* **Ranking could not see any of it.** `openai-codex/gpt-6-luna` kept
+  topping the privacy pool at score 82.33 while every seat was quarantined,
+  so each turn spent its first attempt on a route that could only answer
+  503 before failing over. `PoolManager.credential_rotators` now lets
+  `select()` ask the rotator: a candidate whose pool has no usable seat is
+  demoted behind every candidate that can serve, but is **not dropped** —
+  when it is the only route left the request still reaches the rotator and
+  gets the precise `all_credentials_cooling` reason, per-seat detail and
+  `Retry-After` rather than an empty-pool error. `has_available_credential`
+  returns true while a probe is due, so a recoverable quarantine is demoted
+  only between probes and never for the length of the window.
+
 ## Operational note
 
 A pod restart clears `_refresh_failed_until` — it is in-memory only. If the

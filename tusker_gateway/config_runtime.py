@@ -260,6 +260,11 @@ class ConfigRuntime:
         candidate_pm.catalog_registry = (
             old_pm.catalog_registry if old_pm is not None else None
         )
+        # Ranking must see the live rotators on the rebuilt manager too, or a
+        # reload would silently drop the credential-quarantine demotion.
+        candidate_pm.credential_rotators = self._app.get("credential_rotators") or (
+            old_pm.credential_rotators if old_pm is not None else None
+        )
         if candidate_pm.catalog_registry is not None:
             candidate_pm.extend_pools_with_auto_catalog()
         self._app["pool_manager"] = candidate_pm
@@ -300,6 +305,9 @@ class ConfigRuntime:
             new_pm = PoolManager(new_cfg)
             new_pm._quality = self._app.get("quality_db")
             new_pm.catalog_registry = pm.catalog_registry
+            new_pm.credential_rotators = (
+                self._app.get("credential_rotators") or pm.credential_rotators
+            )
             self._app["pool_manager"] = new_pm
 
     def _rebuild_catalog(self) -> None:

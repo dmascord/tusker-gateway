@@ -1105,6 +1105,12 @@ class CodexTokenRotator:
     # When every seat in the pool is quarantined, one seat is probed per
     # interval instead of answering 503 until the longest cooldown expires.
     _DEFAULT_POOL_PROBE_INTERVAL_SECONDS = 120.0
+    # Ceiling on how often a *long* quarantine is re-probed. A weekly quota
+    # window (Codex answers ``resets_at`` ~3.8 days out) must not cost one
+    # upstream 429 per probe interval: the seat cannot have recovered before
+    # its own reset, so the probe exists only as a safety net against a
+    # cooldown that was parsed or remembered wrongly.
+    _DEFAULT_POOL_PROBE_MAX_INTERVAL_SECONDS = 3600.0
 
     def __init__(
         self,
@@ -1135,6 +1141,10 @@ class CodexTokenRotator:
         # Earliest time a fully quarantined pool may spend one request probing
         # a seat. Without it a stale in-memory cooldown is an outage: nothing
         # else re-reads it, so the pool stays "empty" until a pod restart.
+        # It is pushed out by the *length* of the quarantine (see
+        # ``_probe_backoff_seconds``), not by a fixed interval, so a window
+        # that resets in days is re-checked hourly rather than every two
+        # minutes.
         self._pool_probe_at: float = 0.0
         # ``load_credentials(provider) -> list[dict] | None`` reads the stored
         # credential pool. With it, a rotator about to refresh first adopts a
@@ -1394,9 +1404,11 @@ class CodexTokenRotator:
         if identity:
             self._credential_cooldowns[f"identity:{identity}"] = expiry
         # A quarantine this fresh must not be probed by the same request that
-        # just discovered it; the probe clock starts now.
+        # just discovered it, and a multi-day one must not be re-probed on the
+        # short-window cadence either.
         self._pool_probe_at = max(
-            self._pool_probe_at, time.time() + self._pool_probe_interval_seconds()
+            self._pool_probe_at,
+            time.time() + self._probe_backoff_seconds(expiry - time.time()),
         )
         logger.info(
             "credential cooldown set provider=%s fingerprint=%s label=%s seconds=%.0f",
@@ -1474,6 +1486,41 @@ class CodexTokenRotator:
             )
         except (TypeError, ValueError):
             return cls._DEFAULT_POOL_PROBE_INTERVAL_SECONDS
+
+    @classmethod
+    def _pool_probe_max_interval_seconds(cls) -> float:
+        try:
+            return max(
+                cls._pool_probe_interval_seconds(),
+                float(
+                    os.environ.get(
+                        "TUSKER_OAUTH_POOL_PROBE_MAX_INTERVAL_SECS",
+                        str(cls._DEFAULT_POOL_PROBE_MAX_INTERVAL_SECONDS),
+                    )
+                ),
+            )
+        except (TypeError, ValueError):
+            return cls._DEFAULT_POOL_PROBE_MAX_INTERVAL_SECONDS
+
+    def _probe_backoff_seconds(self, remaining: float) -> float:
+        """How long to wait before probing a seat with ``remaining`` left.
+
+        A short quarantine is re-probed at the normal cadence — that is the
+        case the probe exists for, a window that cleared earlier than the
+        gateway's guess. A long one is re-probed at most every
+        ``remaining / 8``, capped at the max interval, so a real weekly
+        quota costs a handful of upstream 429s instead of one every two
+        minutes while still recovering a wrongly-parsed multi-day cooldown
+        within an hour rather than never (2026-12-10: an hour of 503s that
+        only a restart cleared).
+        """
+        base = self._pool_probe_interval_seconds()
+        if remaining <= 0:
+            return base
+        return max(
+            base,
+            min(self._pool_probe_max_interval_seconds(), remaining / 8.0),
+        )
 
     def _quarantine_state(
         self, idx: int, cred: dict[str, Any], token: str | None, now: float
@@ -1827,10 +1874,11 @@ class CodexTokenRotator:
                 if target is None or now < self._pool_probe_at:
                     return None
                 probe_idx, probe_reason, probe_until = target
-                self._pool_probe_at = now + self._pool_probe_interval_seconds()
+                probe_backoff = self._probe_backoff_seconds(probe_until - now)
+                self._pool_probe_at = now + probe_backoff
                 logger.info(
                     "oauth pool probe provider=%s model=%s credential_index=%d/%d "
-                    "label=%s reason=%s cooldown_remaining_s=%.0f",
+                    "label=%s reason=%s cooldown_remaining_s=%.0f next_probe_in_s=%.0f",
                     self._provider,
                     model,
                     probe_idx + 1,
@@ -1838,6 +1886,7 @@ class CodexTokenRotator:
                     self._credential_label(self._creds[probe_idx], probe_idx),
                     probe_reason,
                     max(0.0, probe_until - now),
+                    probe_backoff,
                 )
             for offset in range(count):
                 idx = (start + offset) % count
@@ -1970,19 +2019,23 @@ class CodexTokenRotator:
                                 refreshed = await self._refresh_one(cred)
                             except Exception as exc:
                                 permanent = self._is_permanent_refresh_error(exc)
-                                self._refresh_failed_until[idx] = time.time() + (
+                                refresh_failed_at = time.time() + (
                                     self._permanent_refresh_cooldown_seconds()
                                     if permanent
                                     else self._refresh_failure_cooldown_seconds()
                                 )
+                                self._refresh_failed_until[idx] = refresh_failed_at
                                 self._refresh_failed_reason[idx] = (
                                     "permanent" if permanent else "transient"
                                 )
                                 # Same rule as a quota quarantine: never probe
-                                # a failure this request just recorded.
+                                # a failure this request just recorded — and a
+                                # 24h permanent rejection is not worth one
+                                # refresh round trip every two minutes.
                                 self._pool_probe_at = max(
                                     self._pool_probe_at,
-                                    time.time() + self._pool_probe_interval_seconds(),
+                                    time.time()
+                                    + self._probe_backoff_seconds(refresh_failed_at - time.time()),
                                 )
                                 self._log_refresh_failure(idx, exc)
                             else:

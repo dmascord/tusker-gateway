@@ -387,6 +387,11 @@ class PoolManager:
     # Optional catalog registry — when set, PoolManager.extend_pools_with_catalog()
     # merges catalog-known models into the allowlist. See catalog.py.
     catalog_registry: object | None = None
+    # Live OAuth credential rotators keyed by provider. Ranking consults them
+    # so a pool whose seats are all quarantined cannot win the top tier on
+    # score alone. The dict object is stable across config reloads (see
+    # ConfigRuntime._rebuild_rotators), so this one reference stays live.
+    credential_rotators: dict[str, Any] | None = None
     # pool_name -> set of (provider, model) pairs auto-added by
     # extend_pools_with_auto_catalog(). Tracked separately from
     # static allowlist so we can prune auto-added entries when
@@ -1549,6 +1554,37 @@ class PoolManager:
             return 0
         return state_key_revision(revision_key[0], revision_key[1], key)
 
+    def _credential_pool_quarantined(self, provider: str, model: str) -> bool:
+        """Whether ``provider``'s credential pool has no seat able to serve.
+
+        The rotator owns the per-seat quarantine, so ranking has to ask it
+        rather than keep a stale copy. ``has_available_credential`` is also
+        true while a pool probe is due, which keeps a recoverable quarantine
+        reachable: the candidate is only demoted between probes, never for
+        the length of the window.
+
+        A provider with a static API key of its own is never gated on the
+        rotator — ``_chat_codex`` does not consult it either.
+        """
+        rotators = self.credential_rotators
+        if not rotators:
+            return False
+        rotator = rotators.get(provider)
+        if rotator is None:
+            return False
+        keys = self.config.get("provider_api_keys") or {}
+        if keys.get(str(provider).lower()):
+            return False
+        has_available = getattr(rotator, "has_available_credential", None)
+        if has_available is None:
+            return False
+        try:
+            return not bool(has_available(model))
+        except Exception:
+            # Selection must survive a broken rotator: an unreadable pool is
+            # not a reason to empty the route list.
+            return False
+
     def select(
         self,
         pool_name: str,
@@ -2348,6 +2384,31 @@ class PoolManager:
                     from tusker_gateway.value import record_shadow_comparison
 
                     record_shadow_comparison(pool_name, actual_pick, value_pick)
+        # 2c. Demote routes whose credential pool is fully quarantined.
+        # They keep their score and stay in the list — if they are all that
+        # is left, the request still reaches the rotator and gets the precise
+        # 503 with Retry-After — but they sort behind every route that can
+        # actually serve, so a healthy alternative is tried first. On
+        # 2026-12-11 openai-codex ranked 82.33 in the privacy pool while all
+        # three seats sat in a weekly quota window, and every turn spent its
+        # first attempt on a route that could only answer 503.
+        demoted = [
+            entry
+            for entry in quality_list
+            if self._credential_pool_quarantined(entry[0], entry[1])
+        ]
+        if demoted and len(demoted) < len(quality_list):
+            demoted_keys = {(entry[0], entry[1]) for entry in demoted}
+            quality_list = [
+                entry for entry in quality_list if (entry[0], entry[1]) not in demoted_keys
+            ] + demoted
+            if len(demoted) <= 6:
+                logger.info(
+                    "pool '%s' credential quarantine demoted=%d routes=%s",
+                    pool_name,
+                    len(demoted),
+                    ",".join(f"{p}/{m}" for p, m, _ in demoted[:6]),
+                )
         if not quality_list:
             # Fallback: pick first candidate
             result = (candidates[0].provider, candidates[0].model)
@@ -2374,6 +2435,17 @@ class PoolManager:
             c for c in candidates
             if score_by_candidate.get((c.provider, c.model), -1) == top_score
         ]
+        # A quarantined route can tie the winner's score, and a tie is what
+        # round-robin inside the tier would hand traffic to. Drop it from the
+        # tier whenever a servable route shares the top score; keep it only
+        # when nothing else can serve, so the client still gets the rotator's
+        # own 503 with its Retry-After instead of an empty-pool error.
+        usable_tier = [
+            c for c in tier_candidates
+            if not self._credential_pool_quarantined(c.provider, c.model)
+        ]
+        if usable_tier:
+            tier_candidates = usable_tier
 
         # Within the top tier, apply weighted selection.
         # Equal weights should distribute traffic, while retaining a

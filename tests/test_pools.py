@@ -3257,3 +3257,87 @@ def test_context_safety_factor_filters_local_candidates_before_dispatch(
     # A small prompt still selects the local route.
     chosen = manager.select("test", context_tokens=required_context_tokens(1_000))
     assert chosen == ("mlx-mac", "local-model")
+
+
+class _RotatorStub:
+    """Stand-in for CodexTokenRotator's availability predicate."""
+
+    def __init__(self, available: bool) -> None:
+        self._available = available
+
+    def has_available_credential(self, model: str | None = None) -> bool:
+        return self._available
+
+
+def _quarantine_manager(tmp_path, rotators, models=None) -> PoolManager:
+    routes = models or [
+        {"provider": "openai-codex", "model": "gpt-6-luna"},
+        {"provider": "groq", "model": "m1"},
+    ]
+    manager = PoolManager(
+        {
+            "pools": {"test": PoolConfig(name="test", models=routes)},
+            "quality_db_path": str(tmp_path / "quality.db"),
+            "provider_api_keys": {"groq": "k-groq"},
+        }
+    )
+
+    class Ranked:
+        def rank(self, candidates):
+            scores = {"openai-codex": 99.0, "groq": 10.0}
+            return [(provider, model, scores.get(provider, 10.0)) for provider, model in candidates]
+
+    manager._quality = Ranked()
+    manager.credential_rotators = rotators
+    return manager
+
+
+def test_credential_quarantine_demotes_a_higher_scored_route(tmp_path, caplog):
+    """A route whose credential pool is quarantined must not win the tier.
+
+    On 2026-12-11 ``openai-codex/gpt-6-luna`` ranked 82.33 at the top of the
+    privacy pool while all three seats sat inside a weekly quota window, so
+    every turn spent its first attempt on a route that could only answer 503
+    before the pool failed over. The rotator owns that state; ranking has to
+    ask it instead of re-deriving it from score.
+    """
+    manager = _quarantine_manager(
+        tmp_path,
+        {"openai-codex": _RotatorStub(False), "groq": _RotatorStub(True)},
+    )
+
+    with caplog.at_level(logging.INFO, logger="tusker_gateway.pools"):
+        chosen = manager.select("test")
+
+    assert chosen == ("groq", "m1")
+    assert "credential quarantine demoted=1 routes=openai-codex/gpt-6-luna" in caplog.text
+
+
+def test_credential_quarantine_keeps_the_route_when_nothing_else_serves(tmp_path):
+    """A quarantined route is demoted, never dropped.
+
+    When it is the only candidate the request must still reach the rotator,
+    which answers with the precise reason, the per-seat detail and a
+    Retry-After — an empty-pool error would hide all of that.
+    """
+    manager = _quarantine_manager(
+        tmp_path,
+        {"openai-codex": _RotatorStub(False), "groq": _RotatorStub(True)},
+        models=[{"provider": "openai-codex", "model": "gpt-6-luna"}],
+    )
+
+    assert manager.select("test") == ("openai-codex", "gpt-6-luna")
+
+
+def test_credential_quarantine_defers_to_a_due_probe(tmp_path):
+    """A quarantine that is ready to be probed stays selectable.
+
+    ``has_available_credential`` is true while a probe is due, which is what
+    keeps a recoverable quarantine reachable: the candidate is demoted only
+    between probes, never for the whole window.
+    """
+    manager = _quarantine_manager(
+        tmp_path, {"openai-codex": _RotatorStub(True), "groq": _RotatorStub(True)}
+    )
+
+    assert manager.select("test") == ("openai-codex", "gpt-6-luna")

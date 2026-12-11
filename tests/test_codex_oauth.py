@@ -1506,3 +1506,59 @@ async def test_expired_seat_with_a_store_is_probed_for_a_replacement(
     reason, retry_after, detail = rotator.unavailable_reason("gpt-6-luna")
     assert reason == "all_credentials_need_reenrollment"
     assert "codex-1:refresh_token_rejected" in detail
+
+
+@pytest.mark.asyncio
+async def test_long_quarantine_is_probed_hourly_not_every_two_minutes(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A weekly quota window must not cost one upstream 429 per interval.
+
+    Codex answers ``429 usage_limit_reached`` with ``resets_at`` roughly 3.8
+    days out: the seat cannot recover before its own reset, so re-probing it
+    every probe interval only burned calls and log lines. The probe survives
+    as the safety net against a cooldown that was parsed wrongly (the class
+    of failure that made 2026-12-10 an outage), but on an hourly cadence.
+    """
+    from tusker_gateway.passthrough import CodexTokenRotator
+
+    rotator = CodexTokenRotator(
+        [{"label": "codex-1", "access_token": "access-0", "account_user_id": "user-0"}],
+        provider="openai-codex",
+    )
+    rotator.cooldown_credential(rotator.fingerprint("access-0"), 331000.0)
+    wait = rotator._pool_probe_at - time.time()
+    assert 3500.0 <= wait <= 3601.0, wait
+
+    # The probe itself is spent on the cooled seat, and the next one is
+    # scheduled an hour out rather than at the short-window cadence.
+    rotator._pool_probe_at = 0.0
+    with caplog.at_level("INFO", logger="tusker_gateway.passthrough"):
+        assert await rotator.get_token("gpt-6-luna") == "access-0"
+    assert "next_probe_in_s=3600" in caplog.text
+    wait = rotator._pool_probe_at - time.time()
+    assert 3500.0 <= wait <= 3601.0, wait
+
+
+@pytest.mark.asyncio
+async def test_short_quarantine_keeps_the_fast_probe_cadence() -> None:
+    """A window that can clear early is still re-probed at the base cadence.
+
+    The probe exists for the quarantine that was too pessimistic, which is by
+    definition the short one: backing that off would reintroduce the outage.
+    """
+    from tusker_gateway.passthrough import CodexTokenRotator
+
+    rotator = CodexTokenRotator(
+        [{"label": "codex-1", "access_token": "access-0", "account_user_id": "user-0"}],
+        provider="openai-codex",
+    )
+    base = rotator._pool_probe_interval_seconds()
+
+    rotator.cooldown_credential(rotator.fingerprint("access-0"), 300.0)
+    assert rotator._pool_probe_at - time.time() <= base + 1.0
+
+    rotator._pool_probe_at = 0.0
+    assert await rotator.get_token("gpt-6-luna") == "access-0"
+    wait = rotator._pool_probe_at - time.time()
+    assert base - 1.0 <= wait <= base + 1.0, wait
