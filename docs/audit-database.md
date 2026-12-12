@@ -16,6 +16,18 @@ fail-closed, healthy requests were aborted and mislabelled as upstream errors.
   `event_type`, `request_id`, `timestamp`, `chain_version`, `chain_mode`,
   `previous_hash`, `hash`, JSON `payload`, and `created_at`.
 
+`created_at` is `double precision` (epoch seconds). It was originally
+declared `REAL`, which is **single precision** on PostgreSQL: at epoch
+~1.7e9 one ulp is 128 s, so every stored event time was off by up to
+±64 s, and the text-protocol read rounded the float4 a second time onto a
+100 s grid (the binary protocol returns the exact float4). Operators saw
+`created_at` disagreeing with the payload's own `timestamp` by a minute or
+two. `_ensure_db()` now widens an existing `real` column at startup with
+`ALTER ... TYPE double precision USING created_at::double precision`; the
+cast is exact and the chain hash covers the payload only, so no chain value
+changes. Rows written before the migration keep their single-precision
+error — it cannot be recovered — while everything written after is exact.
+
 ### Append
 
 `AuditLogger.write()` / `write_sync()` are unchanged; `_append()` dispatches to

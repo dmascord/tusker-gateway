@@ -19,6 +19,27 @@ The 16 recovery events in 20 hours (per the 2026-09-13 review) are
 mostly volume flaps and clean WAL replays. Each one incurs degraded mode
 (state writes lost, in-memory fallback serves traffic).
 
+### Column precision in the shared state database (2026-12-12)
+
+Every timestamp column in the shared state database was declared `REAL`.
+That is float4 on PostgreSQL, and at ~1.7e9 epoch seconds one ulp is 128 s,
+so **every stored timestamp was up to ±64 s away from the value the gateway
+passed in** — cooldown `until_epoch`, rate-limit `last_refill_at`, the
+cache / idempotency / approval / turn-capture TTLs, and the audit
+`created_at` (the anomaly the nightly review reported). Reading through
+psycopg's text protocol rounded the float4 a second time, which is why
+`created_at` also came back quantised to a 100-second grid.
+
+`storage.widen_epoch_columns()` now runs once per process at startup
+(`app.on_startup`) and widens every epoch-shaped `real` column — names
+ending `_at`, `_epoch` or `_until`, plus `period_start` — to
+`double precision`. The cast is exact, so no stored value moves; only
+writes made after the migration are precise, and rows written before it
+keep their single-precision error. Scores, durations and token counts
+(`quality_score`, `cooldown_secs`, `latency_ms`, `tokens`) stay `real`:
+they are not epoch seconds. SQLite's `REAL` is float64, so the sweep is a
+no-op there.
+
 ## HA roadmap
 
 Three phases, each independently shippable.

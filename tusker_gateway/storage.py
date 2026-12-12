@@ -604,6 +604,77 @@ def shared_database(
     return database
 
 
+# Columns that hold absolute epoch seconds rather than a score, a duration or
+# a token count. ``REAL`` is float4 on PostgreSQL: at ~1.7e9 epoch seconds one
+# ulp is 128 s, so every such value was stored up to ±64 s away from the
+# number the gateway passed in (cooldown expiry, rate-limit refill, TTLs,
+# audit ``created_at``). SQLite's ``REAL`` is float64 and needs no change.
+_EPOCH_COLUMN_SUFFIXES = ("_at", "_epoch", "_until")
+_EPOCH_COLUMN_NAMES = frozenset({"period_start"})
+
+
+def _is_epoch_column(name: str) -> bool:
+    return name.endswith(_EPOCH_COLUMN_SUFFIXES) or name in _EPOCH_COLUMN_NAMES
+
+
+def widen_epoch_columns_on(conn: Any, *, table: str | None = None) -> list[str]:
+    """Widen single-precision epoch columns on an open connection.
+
+    Idempotent: PostgreSQL reports ``data_type`` per column, so only columns
+    still declared ``real`` are touched, and each rewrite is an exact
+    ``USING`` cast — no stored value moves, only future writes gain
+    precision. Returns the widened ``table.column`` names. Never raises:
+    this runs on the startup path, and a failed migration must not stop the
+    gateway from serving.
+    """
+    widened: list[str] = []
+    try:
+        if conn.degraded:
+            return []
+        sql = (
+            "SELECT table_name, column_name FROM information_schema.columns "
+            "WHERE table_schema = current_schema() AND data_type = 'real'"
+        )
+        parameters: tuple[Any, ...] = ()
+        if table is not None:
+            sql += " AND table_name = ?"
+            parameters = (table,)
+        rows = conn.execute(sql, parameters).fetchall()
+        for row in rows:
+            row_table, column = str(row[0]), str(row[1])
+            if not _is_epoch_column(column):
+                continue
+            conn.execute(
+                f"ALTER TABLE {row_table} ALTER COLUMN {column} "
+                f"TYPE double precision USING {column}::double precision"
+            )
+            widened.append(f"{row_table}.{column}")
+    except Exception as exc:  # pragma: no cover - startup resilience
+        _LOGGER.warning(
+            "epoch column widening skipped: %s", exc.__class__.__name__
+        )
+        return widened
+    if widened:
+        _LOGGER.info(
+            "widened single-precision epoch columns: %s", ", ".join(widened)
+        )
+    return widened
+
+
+def widen_epoch_columns(db: Database, *, table: str | None = None) -> list[str]:
+    """Open a short transaction and widen every single-precision epoch column."""
+    if not getattr(db, "is_postgres", False):
+        return []
+    try:
+        with db.connection() as conn:
+            return widen_epoch_columns_on(conn, table=table)
+    except Exception as exc:  # pragma: no cover - startup resilience
+        _LOGGER.warning(
+            "epoch column widening skipped: %s", exc.__class__.__name__
+        )
+        return []
+
+
 def purge_sqlite_state_files(
     source_dir: str | os.PathLike[str],
     *,
