@@ -9,6 +9,8 @@ from tusker_gateway.storage import (
     state_degraded_mode,
     state_database_url,
     storage_status,
+    widen_epoch_columns,
+    widen_epoch_columns_on,
 )
 from tusker_gateway.rate_limit import RateLimitConfig, RateLimitPolicy, RateLimiter
 
@@ -96,3 +98,109 @@ def test_rate_limiter_stays_enabled_and_fails_closed_when_postgres_is_down(monke
         pass
     else:
         raise AssertionError("rate limiter did not fail closed")
+
+
+# ---------------------------------------------------------------------------
+# Single-precision epoch columns
+# ---------------------------------------------------------------------------
+#
+# ``REAL`` is float4 on PostgreSQL: at ~1.7e9 epoch seconds one ulp is 128 s,
+# so cooldown expiry, rate-limit refill and TTL timestamps were stored up to
+# ±64 s away from the value the gateway passed in (the audit ``created_at``
+# anomaly was one instance of this). SQLite's ``REAL`` is float64 and must be
+# left alone.
+
+
+class _StubCursor:
+    def __init__(self, rows=()):
+        self._rows = list(rows)
+
+    def fetchall(self):
+        return list(self._rows)
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+
+class _StubConnection:
+    degraded = False
+
+    def __init__(self, real_columns):
+        self.real_columns = list(real_columns)
+        self.statements: list[str] = []
+
+    def execute(self, sql, parameters=()):
+        text = " ".join(str(sql).split())
+        self.statements.append(text)
+        if "information_schema.columns" in text:
+            return _StubCursor(self.real_columns)
+        return _StubCursor()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class _StubDatabase:
+    is_postgres = True
+
+    def __init__(self, real_columns):
+        self._conn = _StubConnection(real_columns)
+
+    def connection(self):
+        return self._conn
+
+
+def test_widen_epoch_columns_is_a_noop_for_sqlite(monkeypatch):
+    monkeypatch.setenv("TUSKER_STORAGE_MODE", "sqlite")
+    monkeypatch.delenv("TUSKER_STATE_DATABASE_URL", raising=False)
+
+    assert widen_epoch_columns(shared_database(":memory:")) == []
+
+
+def test_widen_epoch_columns_widens_only_epoch_columns():
+    db = _StubDatabase([
+        ("cooldowns", "until_epoch"),
+        ("buckets", "last_refill_at"),
+        ("usage", "period_start"),
+        ("model_events", "latency_ms"),
+        ("breakers", "cooldown_secs"),
+        ("model_quality", "quality_score"),
+    ])
+
+    widened = widen_epoch_columns(db)
+
+    assert widened == [
+        "cooldowns.until_epoch",
+        "buckets.last_refill_at",
+        "usage.period_start",
+    ]
+    alters = [s for s in db._conn.statements if s.startswith("ALTER TABLE")]
+    assert alters[0] == (
+        "ALTER TABLE cooldowns ALTER COLUMN until_epoch "
+        "TYPE double precision USING until_epoch::double precision"
+    )
+    # Scores, durations and token counts are not epoch seconds; rewriting
+    # them would be pointless churn on the startup path.
+    assert not any(
+        name in " ".join(alters)
+        for name in ("latency_ms", "cooldown_secs", "quality_score")
+    )
+
+
+def test_widen_epoch_columns_is_idempotent():
+    db = _StubDatabase([])
+
+    assert widen_epoch_columns(db) == []
+    assert [s for s in db._conn.statements if s.startswith("ALTER TABLE")] == []
+
+
+def test_widen_epoch_columns_on_accepts_an_open_connection():
+    conn = _StubConnection([("audit_events", "created_at")])
+
+    widened = widen_epoch_columns_on(conn, table="audit_events")
+
+    assert widened == ["audit_events.created_at"]
+    assert conn.statements[0].endswith("AND table_name = ?")

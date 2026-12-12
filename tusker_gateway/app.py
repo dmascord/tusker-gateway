@@ -348,6 +348,21 @@ def create_app() -> web.Application:
         # One stop signal controls every refresh loop using the shared session.
         stop_event = asyncio.Event()
         app["refresh_stop_event"] = stop_event
+        # Single-precision epoch columns (cooldown expiry, rate-limit refill,
+        # cache/idempotency TTLs, audit created_at) lose up to ±64 s on
+        # PostgreSQL: `REAL` is float4 there, and at ~1.7e9 epoch seconds one
+        # ulp is 128 s. Widen them once per process, before any store writes
+        # a fresh timestamp. No stored value moves — the cast is exact.
+        from tusker_gateway.storage import shared_database, widen_epoch_columns
+
+        try:
+            widen_epoch_columns(
+                shared_database(config.get("quality_db_path", "data/quality.db"))
+            )
+        except Exception as exc:  # pragma: no cover - startup resilience
+            startup_log.warning(
+                "epoch column widening skipped: %s", exc.__class__.__name__
+            )
         # Hydrate persistent cooldowns into the in-memory tracker
         try:
             from pathlib import Path as _P
