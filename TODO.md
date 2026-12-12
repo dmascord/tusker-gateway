@@ -1,7 +1,29 @@
 # Project TODOs
 
 
-## Nightly review follow-up (2026-12-12) — implemented, uncommitted
+## Nightly review follow-up (2026-12-12) — SHIPPED
+
+Committed as `ffbd360` (PR #115, branch `fix/nightly-review-followup`,
+which also carries the six earlier deployed-but-unpushed commits), built and
+deployed as image `sha256:9eb8e08e…` on all three workloads, manifest pins
+committed as `682d505`. `k8s/verify-provenance.sh` reports all tracked
+manifests, live Deployments, running pods and `/health` in agreement.
+Live verification after the rollout:
+
+- `/health` reports `commit: ffbd3608…`, state store `postgres`, not degraded.
+- `GET /v1/provider-health` carries the new `longest_cooldown_seconds` and
+  `provider_wide_seconds_remaining`. It also surfaced the pre-existing long
+  windows this change is meant to make visible: `workers-ai` ~28.5 days,
+  `ollama-cloud` ~23.8 days, `cohere` ~7.9 days — all persisted rows written
+  before the cap, still running to expiry.
+- `GET /admin/audit/events?failed_only=1` returns 43 events in 10 minutes:
+  38×403, 2×400 with `failure_class`, and **3×200 with a populated
+  `failure_class`** — precisely the post-commit failures `status_min=400`
+  cannot see. `failure_class=rate_limit_exceeded` returns three status-200
+  events on its own.
+- A live `stream: "yes"` rejection now records
+  `failure_class: invalid_stream` + `error_detail: "stream must be a boolean"`
+  (card #13); before the change that branch recorded a bare status.
 
 Four findings from the Sillage `daily gateway review` cards were implemented
 in the working tree, each with a regression test that fails against the
@@ -49,9 +71,18 @@ the optional audit `outcome` filter and cursor paging (#12) — those alter
 fields inside the integrity-chained log and need an operator decision — plus
 the timeout budgets (#8/#11) and catalog advertising of dead routes (#17).
 
-**Still open outside the code:** no commit, no push, no deploy; and cards
-#1–#4 on the Sillage board are already fixed (`18fea98`, `cf18821`) but still
-sit in `todo`, so they should be closed to stop them being re-reported.
+**Still open outside the code:** cards #1–#4 on the Sillage board are already
+fixed (`18fea98`, `cf18821`) but still sit in `todo`, so they should be closed
+to stop them being re-reported.
+
+**Observation for a follow-up card (pre-existing, not changed here):** the
+audit `created_at` column disagrees with the payload's own `timestamp` — on
+2026-12-12 events timestamped `07:35:34Z` were stored with
+`created_at: 1797061000.0` (`07:36:40Z`), ~66 s ahead and quantised to a
+100-second grid, across every row sampled. `since_seconds` therefore windows
+slightly wide rather than narrow, so nothing is hidden; but the column is not
+a trustworthy event time. The write path passes plain `time.time()`, so the
+distortion happens between the insert and the read.
 
 ## Gateway follow-up audit (2026-11-25) — DONE
 
