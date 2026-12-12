@@ -95,6 +95,27 @@ database — 33 `real` columns across 22 tables, including cooldown
 approval / turn-capture TTLs. `storage.widen_epoch_columns()` now sweeps
 them all once per process at startup; see `docs/postgres-ha-design.md`.
 
+**Shipped and verified in production (PR #117, `1c89966d`, image
+`sha256:cbc587d0…`, 2026-12-13):** 0 epoch-shaped `real` columns remain;
+a fresh audit row's `created_at` matches its payload `timestamp` to
+0.261 s; cooldown/refill epochs are off the 100 s grid.
+
+**The first deploy of this sweep caused a ~13 h intermittent 503 window**
+(2026-12-12): the sweep runs synchronously in one transaction before the
+server binds, and `turn_captures` (1.79 GB) needs >5 min per column —
+longer than the 300 s startup probe — so containers were killed mid-
+sweep, the transaction rolled back, and the locks it held on every
+already-altered table blocked the request path on *all* replicas
+(including the old image). Postmortem:
+`docs/incidents/2026-12-13-epoch-sweep-startup-wedge.md`.
+
+**OPEN — harden the sweep** (the migration itself is complete, so this is
+defence-in-depth for the next startup migration): run it after the server
+binds, commit after each `ALTER` so locks never accumulate, set
+lock/statement timeouts, and skip tables over ~100 MB with a logged
+warning. Regression test must fail against the current single-transaction
+implementation.
+
 ## Gateway follow-up audit (2026-11-25) — DONE
 
 Eight defects from the post-resilience audit were fixed in PR #92 and
