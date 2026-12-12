@@ -342,3 +342,149 @@ def test_day_unit_does_not_fire_on_unrelated_text():
     assert _cooldown_seconds_for_429(
         {"body": "see https://example.com/docs/abc 5 items", "headers": {}}
     ) == 60.0
+
+
+# --- Keyword-guess ceilings (a bare word must not quarantine for a month) ---
+
+def test_month_keyword_guess_is_capped_at_a_day():
+    """The bare word "month" is a guess, not a stated reset.
+
+    Before the cap, any 429 body containing ``month`` returned 30 days, and
+    for a provider outside ``MODEL_SCOPED_COOLDOWN_PROVIDERS`` that window was
+    mirrored provider-wide with no re-probe: one response removed every route
+    on the provider for a month.
+    """
+    from tusker_gateway.cooldown import _cooldown_seconds_for_429
+
+    body = "your requests are paused until the month ends"
+    assert _cooldown_seconds_for_429({"body": body, "headers": {}}) <= 86400.0
+
+
+def test_week_keyword_guess_is_capped_at_a_day():
+    from tusker_gateway.cooldown import _cooldown_seconds_for_429
+
+    body = "your requests are paused until the week ends"
+    assert _cooldown_seconds_for_429({"body": body, "headers": {}}) <= 86400.0
+
+
+def test_keyword_guess_cap_is_env_tunable(monkeypatch):
+    from tusker_gateway.cooldown import _cooldown_seconds_for_429
+
+    monkeypatch.setenv("TUSKER_QUOTA_KEYWORD_COOLDOWN_SECS", "7200")
+    body = "your requests are paused until the month ends"
+    assert _cooldown_seconds_for_429({"body": body, "headers": {}}) == 7200.0
+
+
+def test_keyword_guess_cap_ignores_an_unusable_value(monkeypatch):
+    from tusker_gateway.cooldown import _cooldown_seconds_for_429
+
+    monkeypatch.setenv("TUSKER_QUOTA_KEYWORD_COOLDOWN_SECS", "not-a-number")
+    body = "your requests are paused until the month ends"
+    assert _cooldown_seconds_for_429({"body": body, "headers": {}}) == 86400.0
+
+
+def test_provider_stated_reset_is_not_capped_by_the_keyword_ceiling():
+    """A window the upstream actually stated keeps its full length."""
+    from tusker_gateway.cooldown import _cooldown_seconds_for_429
+
+    body = "usage limit reached (resets in 15d 8h)"
+    seconds = _cooldown_seconds_for_429({"body": body, "headers": {}})
+    assert seconds > 14 * 86400
+
+
+def test_provider_wide_mirror_is_capped_while_the_model_window_is_not():
+    """The sibling-facing mirror gets the ceiling; the stated window does not.
+
+    For a provider whose limits are provider-wide, one model's window wrote an
+    identical provider-wide entry, so a 15-day statement about one model also
+    removed every other model for 15 days with nothing ever re-probed.
+    """
+    tracker = CooldownTracker()
+
+    tracker.cooldown("workers-ai", "cf/bge-small-en", 15 * 86400)
+
+    # The exhausted route keeps the stated window...
+    assert tracker.remaining_cooldown_seconds(
+        "workers-ai", "cf/bge-small-en"
+    ) > 14 * 86400
+    # ...but a healthy sibling is held for at most the ceiling.
+    assert tracker.remaining_cooldown_seconds(
+        "workers-ai", "some/healthy-model"
+    ) <= 86400.0 + 1.0
+
+
+def test_provider_wide_mirror_cap_is_env_tunable(monkeypatch):
+    tracker = CooldownTracker()
+    monkeypatch.setenv("TUSKER_PROVIDER_WIDE_COOLDOWN_CAP_SECS", "3600")
+
+    tracker.cooldown("workers-ai", "cf/bge-small-en", 15 * 86400)
+
+    assert tracker.remaining_cooldown_seconds(
+        "workers-ai", "some/healthy-model"
+    ) <= 3600.0 + 1.0
+
+
+def test_empty_model_keeps_the_full_provider_wide_window():
+    """An explicit provider-wide sentinel is a stated provider-wide window."""
+    tracker = CooldownTracker()
+
+    tracker.cooldown("workers-ai", "", 15 * 86400)
+
+    assert tracker.remaining_cooldown_seconds("workers-ai", "any-model") > 14 * 86400
+
+
+# --- Persistence must not undo the in-memory ceilings ----------------------
+
+
+def _stored_until(store, table: str, key: tuple[str, ...]) -> float:
+    with store._connect() as conn:
+        if table == "provider_cooldowns":
+            row = conn.execute(
+                "SELECT until_epoch FROM provider_cooldowns WHERE provider = ?",
+                key,
+            ).fetchone()
+        else:
+            row = conn.execute(
+                "SELECT until_epoch FROM cooldowns WHERE provider = ? AND model = ?",
+                key,
+            ).fetchone()
+    assert row is not None, (table, key)
+    return float(row[0])
+
+
+def test_persisted_provider_mirror_is_capped(tmp_path):
+    """A restart must not restore the quarantine the tracker had shortened.
+
+    ``PersistentCooldownStore.record`` mirrors a model's window into
+    ``provider_cooldowns`` so a restart cannot immediately probe a
+    quota-exhausted provider.  It copied the model's window verbatim, so the
+    provider-wide ceiling applied in memory was undone by the next hydration:
+    the tracker held siblings for a day while the store still held them for
+    the upstream's full window.
+    """
+    import time as _time
+
+    from tusker_gateway.persistent_cooldown import PersistentCooldownStore
+
+    store = PersistentCooldownStore(db_path=tmp_path / "cooldowns.db")
+    store.record("workers-ai", "cf/bge-small-en", 15 * 86400)
+
+    provider_remaining = _stored_until(store, "provider_cooldowns", ("workers-ai",)) - _time.time()
+    model_remaining = _stored_until(store, "cooldowns", ("workers-ai", "cf/bge-small-en")) - _time.time()
+    # The exhausted route keeps the stated window...
+    assert model_remaining > 14 * 86400
+    # ...but the sibling-suppressing mirror does not.
+    assert provider_remaining <= 86400 + 5
+
+
+def test_persisted_explicit_provider_window_is_kept(tmp_path):
+    """A deliberately provider-wide window is a statement, not a mirror."""
+    import time as _time
+
+    from tusker_gateway.persistent_cooldown import PersistentCooldownStore
+
+    store = PersistentCooldownStore(db_path=tmp_path / "cooldowns.db")
+    store.record("workers-ai", "", 15 * 86400)
+
+    remaining = _stored_until(store, "provider_cooldowns", ("workers-ai",)) - _time.time()
+    assert remaining > 14 * 86400

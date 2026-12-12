@@ -73,6 +73,123 @@ def test_query_filters_by_status_min(audited_db):
     assert [r["payload"]["request_id"] for r in rows] == ["req_bad"]
 
 
+def test_failed_only_selects_post_commit_failures(audited_db):
+    """A status-200 event carrying a failure is a failure.
+
+    ``status_min=400`` cannot see it: a provider failure that happens after
+    the 200 is committed is stored with ``status: 200`` and a populated
+    ``failure_class``.  On the live gateway that hid roughly half of all
+    provider failures from the query the diagnostic agent is told to run.
+    """
+    config, _db_path, _now = audited_db
+    logger = AuditLogger(config)
+    logger.write_sync({
+        "event_type": "gateway.request",
+        "status": 200,
+        "request_id": "req_post_commit",
+        "provider": "openrouter",
+        "failure_class": "rate_limit_exceeded",
+        "error_detail": "upstream 429 after the response was committed",
+    })
+
+    rows, _scan = AuditLogger.query_db(
+        config, event_type="gateway.request", since_seconds=3600,
+        limit=10, failed_only=True,
+    )
+    ids = [r["payload"]["request_id"] for r in rows]
+    # The clean 200 is excluded; the committed-200 failure and the real 502
+    # are both returned.
+    assert ids == ["req_post_commit", "req_bad"], ids
+
+
+def test_failed_only_still_honours_status_min(audited_db):
+    """The filters combine: both must match."""
+    config, _db_path, _now = audited_db
+    logger = AuditLogger(config)
+    logger.write_sync({
+        "event_type": "gateway.request",
+        "status": 200,
+        "request_id": "req_post_commit",
+        "failure_class": "rate_limit_exceeded",
+    })
+
+    rows, _scan = AuditLogger.query_db(
+        config, event_type="gateway.request", since_seconds=3600,
+        limit=10, failed_only=True, status_min=400,
+    )
+    assert [r["payload"]["request_id"] for r in rows] == ["req_bad"]
+
+
+def test_failed_only_treats_a_stream_error_as_a_failure(audited_db):
+    """A post-commit stream failure is recorded on a 200 too."""
+    config, _db_path, _now = audited_db
+    logger = AuditLogger(config)
+    logger.write_sync({
+        "event_type": "gateway.request",
+        "status": 200,
+        "request_id": "req_stream_died",
+        "stream_error": "provider_stream_closed",
+        "stream_error_code": "provider_stream_closed",
+    })
+
+    rows, _scan = AuditLogger.query_db(
+        config, event_type="gateway.request", since_seconds=3600,
+        limit=10, failed_only=True,
+    )
+    ids = [r["payload"]["request_id"] for r in rows]
+    assert "req_stream_died" in ids, ids
+    assert "req_ok" not in ids, ids
+
+
+def test_failure_class_filter_selects_one_class(audited_db):
+    """An operator can ask for one fault class across statuses."""
+    config, _db_path, _now = audited_db
+    logger = AuditLogger(config)
+    for request_id, status, failure_class in (
+        ("req_timeout_a", 504, "provider_timeout"),
+        ("req_timeout_b", 200, "provider_timeout"),
+        ("req_rate_limit", 429, "rate_limit_exceeded"),
+    ):
+        logger.write_sync({
+            "event_type": "gateway.request",
+            "status": status,
+            "request_id": request_id,
+            "failure_class": failure_class,
+        })
+
+    rows, _scan = AuditLogger.query_db(
+        config, event_type="gateway.request", since_seconds=3600,
+        limit=10, failure_class="provider_timeout",
+    )
+    ids = {r["payload"]["request_id"] for r in rows}
+    # The status-200 timeout is selected: the class filter is not a status
+    # filter in disguise.
+    assert ids == {"req_timeout_a", "req_timeout_b"}, ids
+
+
+def test_failure_class_filter_with_no_match_returns_empty(audited_db):
+    config, _db_path, _now = audited_db
+    rows, scan = AuditLogger.query_db(
+        config, event_type="gateway.request", since_seconds=3600,
+        limit=10, failure_class="no_such_class",
+    )
+    assert rows == []
+    assert scan["window_exhausted"] is True
+    assert scan["matched"] == 0
+
+
+def test_filtered_query_does_not_append_to_the_chain(audited_db):
+    """New filters must stay read-only like the ones they sit beside."""
+    config, _db_path, _now = audited_db
+    before = AuditLogger.verify_db(config)
+    AuditLogger.query_db(
+        config, event_type="gateway.request", since_seconds=3600,
+        limit=50, failed_only=True, failure_class="rate_limit_exceeded",
+    )
+    after = AuditLogger.verify_db(config)
+    assert before == after == (True, 3)
+
+
 def test_query_honours_limit(audited_db):
     config, _db_path, _now = audited_db
     rows, _scan = AuditLogger.query_db(config, since_seconds=3600, limit=2)

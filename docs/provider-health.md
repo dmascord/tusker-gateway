@@ -26,6 +26,7 @@ middleware.
       "ready": true,
       "cooling_routes": 0,
       "next_reset_seconds": 0,
+      "longest_cooldown_seconds": 0,
       "requests_today": 8,
       "failures_today": 0,
       "success_rate_today": 1.0
@@ -33,6 +34,14 @@ middleware.
   ]
 }
 ```
+
+`next_reset_seconds` is the *soonest* window; `longest_cooldown_seconds` is
+the longest one. Without the second number a month-long quarantine and a
+60-second blip both read as "not ready, resets in 1m". When every route on a
+provider is suppressed by one model's mirrored 429, the row also carries
+`provider_wide_seconds_remaining` — that field is absent when only individual
+model routes are cooling, so its presence answers "is the whole provider
+parked, or just one model?" without counting entries.
 
 `capacity` is included per provider when a capacity group has counters:
 

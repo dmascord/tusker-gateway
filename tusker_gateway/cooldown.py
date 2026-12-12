@@ -23,6 +23,58 @@ MAX_COOLDOWN_SECS = 30 * 86400.0 # 30 days
 # windows are handled deliberately by the body heuristics below.
 MAX_RETRY_AFTER_SECS = 3600.0
 
+# Ceilings for windows the gateway *infers* rather than reads from the
+# upstream. Both default to a day and are operator-tunable.
+#
+# A cooldown guessed from a bare keyword is the weakest signal in this
+# module: before the cap, the word "month" anywhere in a 429 body returned
+# 30 days, and -- because the provider-wide mirror copies a model's window
+# verbatim for providers outside ``MODEL_SCOPED_COOLDOWN_PROVIDERS`` -- one
+# such response removed every route on the provider for a month with nothing
+# ever re-probed to discover the quota had reset.
+DEFAULT_KEYWORD_GUESS_COOLDOWN_SECS = 86_400.0
+DEFAULT_PROVIDER_WIDE_COOLDOWN_CAP_SECS = 86_400.0
+
+
+def _bounded_env_secs(name: str, default: float) -> float:
+    """Read a duration env var, falling back to *default* when unusable.
+
+    A typo in an operator override must not disable the ceiling it was
+    setting, so an unparsable or non-positive value is ignored rather than
+    raised through the request path.
+    """
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if value <= 0:
+        return default
+    return min(value, MAX_COOLDOWN_SECS)
+
+
+def keyword_guess_cooldown_cap() -> float:
+    """Ceiling for a window inferred from a bare word in the body."""
+    return _bounded_env_secs(
+        "TUSKER_QUOTA_KEYWORD_COOLDOWN_SECS",
+        DEFAULT_KEYWORD_GUESS_COOLDOWN_SECS,
+    )
+
+
+def provider_wide_cooldown_cap() -> float:
+    """Ceiling for the provider-wide mirror of a model-scoped window.
+
+    The model-scoped entry keeps whatever the upstream stated; only the
+    mirror that suppresses *sibling* routes is capped, so one exhausted model
+    cannot hold the whole provider for weeks.
+    """
+    return _bounded_env_secs(
+        "TUSKER_PROVIDER_WIDE_COOLDOWN_CAP_SECS",
+        DEFAULT_PROVIDER_WIDE_COOLDOWN_CAP_SECS,
+    )
+
 # Escalation ladder for transient provider failures (5xx, and transport
 # errors with no status). The first ``TRANSIENT_ESCALATE_AFTER`` consecutive
 # failures keep the breaker policy cooldown so a genuinely brief blip
@@ -207,7 +259,8 @@ class CooldownTracker:
         if seconds <= 0:
             return
         seconds = min(seconds, MAX_COOLDOWN_SECS)
-        until = time.monotonic() + seconds
+        now = time.monotonic()
+        until = now + seconds
         self._cooldowns[(provider, model)] = Cooldown(until=until)
         # OpenRouter, Gemini, Groq, and Anthropic publish model/model-class
         # rate limits. Keep those cooldowns model-scoped; a 429 from one
@@ -218,9 +271,24 @@ class CooldownTracker:
             # can report different Retry-After values during one outage; a
             # later, shorter response must not make the provider eligible
             # again before the longer window expires.
+            mirror_seconds = seconds
+            if model:
+                # This window is derived from one model's response, not
+                # stated provider-wide by the upstream, so cap it: the
+                # exhausted route keeps its full window above while a healthy
+                # sibling is released at the ceiling instead of being held for
+                # as long as the upstream's longest quota window.
+                mirror_seconds = min(seconds, provider_wide_cooldown_cap())
+                if mirror_seconds < seconds:
+                    logger.info(
+                        'cooldown provider-wide mirror %s capped to %.0fs '
+                        '(model window %.0fs)',
+                        provider, mirror_seconds, seconds,
+                    )
+            mirror_until = now + mirror_seconds
             current = self._provider_default.get(provider)
-            if current is None or current.until < until:
-                self._provider_default[provider] = Cooldown(until=until)
+            if current is None or current.until < mirror_until:
+                self._provider_default[provider] = Cooldown(until=mirror_until)
         logger.info('cooldown set %s/%s for %.0fs', provider, model, seconds)
 
     def cooldown_group(self, group: str, seconds: float) -> None:
@@ -622,9 +690,14 @@ def _cooldown_seconds_for_429(exc: dict[str, Any]) -> float:
         )
         return quota_cooldown
 
-    # Generic heuristic fallbacks (URLs already stripped)
-    if "week" in body_for_hints: return 7 * 86400.0
-    if "month" in body_for_hints: return 30 * 86400.0
+    # Generic heuristic fallbacks (URLs already stripped). These infer a
+    # window from a bare word rather than reading a stated reset, so they are
+    # capped by ``keyword_guess_cooldown_cap`` (24h by default): a guess must
+    # not quarantine a provider for a month on the strength of the word
+    # "month" appearing somewhere in the body.
+    keyword_cap = keyword_guess_cooldown_cap()
+    if "week" in body_for_hints: return min(7 * 86400.0, keyword_cap)
+    if "month" in body_for_hints: return min(30 * 86400.0, keyword_cap)
     if "hour" in body_for_hints: return 3600.0
     m = re.search(r"(\d+)\s*/\s*day", body_for_hints)
     if m: return 86400.0 / float(m.group(1))

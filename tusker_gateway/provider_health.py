@@ -59,6 +59,7 @@ def _provider_summary(
     provider: str,
     *,
     cooldown_seconds: list[float],
+    provider_wide_seconds: list[float],
     capacity: dict[str, Any] | None,
     usage: dict[str, Any] | None,
     group_cooldowns: dict[str, list[float]],
@@ -70,6 +71,7 @@ def _provider_summary(
     # cooling routes rather than every model that inherits the same window.
     cooling = len({round(s, 1) for s in active})
     next_reset = min(active) if active else 0.0
+    longest = max(active) if active else 0.0
 
     # A shared capacity group under quarantine blocks this provider's routes
     # even though the provider itself has no cooldown of its own.
@@ -92,12 +94,21 @@ def _provider_summary(
         "ready": cooling == 0 and group_cooling == 0,
         "cooling_routes": cooling,
         "next_reset_seconds": round(next_reset, 1) if next_reset else 0,
+        # ``next_reset_seconds`` is the soonest window; without the longest
+        # one a month-long quarantine is indistinguishable from a 60s blip.
+        "longest_cooldown_seconds": round(longest, 1) if longest else 0,
         "requests_today": requests,
         "failures_today": failures,
         "success_rate_today": (
             round(success_rate, 4) if success_rate is not None else None
         ),
     }
+    # Only a provider-wide window is reported here: it is what suppresses
+    # every route on the provider, and it is invisible in the model entries
+    # when one model's 429 was mirrored provider-wide.
+    wide_active = [s for s in provider_wide_seconds if s > 0]
+    if wide_active:
+        row["provider_wide_seconds_remaining"] = round(max(wide_active), 1)
     if capacity:
         row["capacity"] = {
             "active": int(capacity.get("active") or 0),
@@ -173,6 +184,7 @@ def provider_health_payload(
     }
 
     by_provider: dict[str, list[float]] = {}
+    provider_wide: dict[str, list[float]] = {}
     provider_models: dict[str, set[str]] = {}
     group_cooldowns: dict[str, list[float]] = {}
 
@@ -192,6 +204,7 @@ def provider_health_payload(
             continue
         seconds = float(entry.get("seconds_remaining") or 0.0)
         by_provider.setdefault(provider, []).append(seconds)
+        provider_wide.setdefault(provider, []).append(seconds)
 
     for entry in cooldowns.get("groups") or []:
         group = str(entry.get("group") or "").strip().lower()
@@ -259,6 +272,7 @@ def provider_health_payload(
         _provider_summary(
             provider,
             cooldown_seconds=by_provider.get(provider, []),
+            provider_wide_seconds=provider_wide.get(provider, []),
             capacity=provider_capacity.get(provider),
             usage=provider_usage.get(provider),
             group_cooldowns=group_cooldowns,

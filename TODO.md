@@ -1,6 +1,58 @@
 # Project TODOs
 
 
+## Nightly review follow-up (2026-12-12) — implemented, uncommitted
+
+Four findings from the Sillage `daily gateway review` cards were implemented
+in the working tree, each with a regression test that fails against the
+unfixed tree:
+
+1. **The audit query cannot select post-commit failures (card #14).**
+   `AuditLogger.query_db` takes `failed_only` and `failure_class`, and
+   `GET /admin/audit/events` exposes both. Status alone hid 93 of 170
+   provider failures (status 200 plus a populated `failure_class`) from the
+   one query an operator or diagnostic agent is told to run. Read-side only:
+   stored payloads, `outcome` and the integrity chain are untouched.
+2. **Successful failovers left the failed candidate's fault in place
+   (card #15).** New `observability.clear_access_log_context`; the pool
+   success path drops `failure_class` / `error_detail` that an earlier
+   candidate wrote, and `fallback_reason` now keys off `dispatch_count`
+   instead of `attempts`, which a refunded 429 attempt had already dropped.
+3. **Client-side 400s were unattributed (card #13).** The chat and
+   Responses `BadRequestError` / `PayloadTooLargeError` branches now call
+   `set_access_log_context` the way the generic provider path does, so a
+   rejected body records `failure_class` and `error_detail`.
+4. **One quota 429 quarantined a provider for up to 30 days with no re-probe
+   (card #22, conservative half).** Bare `week` / `month` keyword guesses and
+   the provider-wide mirror of a model's window — in memory *and* in
+   `PersistentCooldownStore`, so a restart cannot restore it — now stop at 24 h
+   (`TUSKER_QUOTA_KEYWORD_COOLDOWN_SECS`, `TUSKER_PROVIDER_WIDE_COOLDOWN_CAP_SECS`,
+   both default 86400, invalid values ignored). Windows the upstream stated
+   (reset dates, `Retry-After`, compound durations) keep their full length.
+   `/v1/provider-health` additionally reports `longest_cooldown_seconds` and
+   `provider_wide_seconds_remaining` so a long provider-wide quarantine is
+   readable rather than just `ready: false`.
+
+Regression coverage: 25 tests fail against the unfixed tree — 6 new in
+`tests/test_audit_query.py`, 2 in the new
+`tests/test_bad_request_audit_attribution.py`, 6 in the new
+`tests/test_failover_audit_attribution.py` (4 of them fail at import until
+`clear_access_log_context` exists, and the 2 failover assertions were also
+verified to fail when the helper exists but the success path never calls it),
+7 in `tests/test_cooldown.py`, 3 in `tests/test_provider_health.py` and the
+rewritten `tests/test_pools.py::test_cooldown_parsing`. Verified by stashing
+`tusker_gateway/` and re-running. Offline suite green. Docs updated:
+`docs/audit-database.md`, `docs/provider-health.md`, `docs/solution.md`.
+
+Deferred deliberately: provider-health `ready` semantics + ledger (#10/#20),
+the optional audit `outcome` filter and cursor paging (#12) — those alter
+fields inside the integrity-chained log and need an operator decision — plus
+the timeout budgets (#8/#11) and catalog advertising of dead routes (#17).
+
+**Still open outside the code:** no commit, no push, no deploy; and cards
+#1–#4 on the Sillage board are already fixed (`18fea98`, `cf18821`) but still
+sit in `todo`, so they should be closed to stop them being re-reported.
+
 ## Gateway follow-up audit (2026-11-25) — DONE
 
 Eight defects from the post-resilience audit were fixed in PR #92 and

@@ -1625,10 +1625,15 @@ def test_disabled_provider_is_removed_from_pool_candidates(tmp_path):
 
 def test_cooldown_parsing():
     assert _cooldown_seconds_for_429({"headers": {"Retry-After": "10"}}) == 10
-    # "this week" → 7 days = 604800s (rate-limit windows are honored as written)
-    assert _cooldown_seconds_for_429({"body": "limit exceeded for this week"}) == 7 * 86400
-    # "this month" → 30 days
-    assert _cooldown_seconds_for_429({"body": "limit exceeded for this month"}) == 30 * 86400
+    # Bare keyword windows are guesses, not stated resets: they are capped at
+    # TUSKER_QUOTA_KEYWORD_COOLDOWN_SECS (24h by default) so one 429 cannot
+    # quarantine a provider for a week or a month with no re-probe. The
+    # upstream saying *when* to come back (a reset date, a duration like
+    # "15d 8h", Retry-After) is still honoured at full length.
+    # "this week" → 7 days, capped to the keyword ceiling
+    assert _cooldown_seconds_for_429({"body": "limit exceeded for this week"}) == 86400
+    # "this month" → 30 days, capped to the keyword ceiling
+    assert _cooldown_seconds_for_429({"body": "limit exceeded for this month"}) == 86400
     # "50/day" → 86400/50 = 1728s between requests
     assert _cooldown_seconds_for_429({"body": "reached 50/day limit"}) == 86400 / 50
     # "rate limited" generic → 60s fallback

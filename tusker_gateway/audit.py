@@ -123,6 +123,24 @@ class AuditWriteError(RuntimeError):
     """Raised when fail-closed audit persistence cannot complete."""
 
 
+def _payload_records_failure(payload: Mapping[str, Any]) -> bool:
+    """Whether an event records a failure, whatever its status says.
+
+    ``status`` alone answers this for pre-dispatch and upstream rejections,
+    but not for a provider failure that happened after the HTTP 200 was
+    committed: the event is stored with ``status: 200``, ``outcome:
+    "allowed"`` and a populated ``failure_class`` / ``stream_error``.  Those
+    are exactly the events a ``status_min=400`` query cannot return, and on a
+    busy gateway they were roughly half of all provider failures.
+    """
+    try:
+        if int(payload.get("status") or 0) >= 400:
+            return True
+    except (TypeError, ValueError):
+        return True
+    return bool(payload.get("failure_class") or payload.get("stream_error"))
+
+
 class AuditLogger:
     """Write integrity-chained audit events to the state DB or a JSONL file."""
 
@@ -593,6 +611,8 @@ class AuditLogger:
         since_seconds: float = 86_400.0,
         limit: int = 200,
         status_min: int = 0,
+        failed_only: bool = False,
+        failure_class: str = "",
         database_path: str = "",
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """Return recent audit events, newest first, plus a scan report.
@@ -612,8 +632,17 @@ class AuditLogger:
         therefore paged by primary key until the caller's ``limit`` matching
         rows are found or the window is exhausted, and the report says how
         far back it actually got and whether it stopped early.
+
+        ``failed_only`` matches every event that records a failure however
+        the status reads, and ``failure_class`` selects one fault class.
+        Both exist because status alone cannot see a provider failure that
+        happened after the 200 was committed: those events are stored with
+        ``status: 200`` and a populated ``failure_class`` / ``stream_error``,
+        so ``status_min=400`` hid them from the one query an operator (or an
+        unattended diagnostic agent) is told to run.
         """
         limit = max(1, min(int(limit), 1_000))
+        failure_class = (failure_class or "").strip()
         cutoff = time.time() - max(0.0, float(since_seconds))
         clauses = ["created_at >= ?"]
         parameters: list[Any] = [cutoff]
@@ -666,6 +695,12 @@ class AuditLogger:
                     except (TypeError, ValueError):
                         continue
                     if status_min and int(payload.get("status") or 0) < int(status_min):
+                        continue
+                    if failed_only and not _payload_records_failure(payload):
+                        continue
+                    if failure_class and str(
+                        payload.get("failure_class") or ""
+                    ) != failure_class:
                         continue
                     rows.append({
                         "sequence": int(sequence),

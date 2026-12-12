@@ -136,3 +136,44 @@ class _Stub:
 
 class _DummyRequest:
     app: dict = {}
+
+
+def test_long_provider_wide_window_is_visible():
+    """A provider-wide quarantine must be readable, not just 'not ready'.
+
+    A single model's 429 mirrors provider-wide for providers outside
+    ``MODEL_SCOPED_COOLDOWN_PROVIDERS``; without this field an operator sees
+    ``ready: false`` and cannot tell whether one model is parked or every
+    route on the provider is, nor for how long.
+    """
+    out = _payload(
+        cooldowns={
+            "providers": [
+                {"provider": "workers-ai", "seconds_remaining": 2_480_000.0},
+            ]
+        },
+    )
+    row = next(r for r in out["providers"] if r["provider"] == "workers-ai")
+    assert row["provider_wide_seconds_remaining"] == 2_480_000.0
+    assert row["longest_cooldown_seconds"] == 2_480_000.0
+
+
+def test_model_scoped_window_is_not_reported_as_provider_wide():
+    out = _payload(
+        cooldowns={
+            "models": [
+                {"provider": "openai-codex", "model": "a", "seconds_remaining": 3_000_000.0},
+            ]
+        },
+    )
+    row = next(r for r in out["providers"] if r["provider"] == "openai-codex")
+    assert "provider_wide_seconds_remaining" not in row
+    # The length is still reported, so a month-long model window is visible.
+    assert row["longest_cooldown_seconds"] == 3_000_000.0
+
+
+def test_ready_provider_reports_zero_longest_cooldown():
+    out = _payload(usage={"apim": {"requests": 5, "successes": 5, "failures": 0}})
+    row = next(r for r in out["providers"] if r["provider"] == "apim")
+    assert row["longest_cooldown_seconds"] == 0
+    assert "provider_wide_seconds_remaining" not in row

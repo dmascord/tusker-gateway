@@ -68,7 +68,7 @@ from tusker_gateway.identity import (
     pool_allowed_for_request,
     provider_patterns_for_request,
 )
-from tusker_gateway.observability import set_access_log_context
+from tusker_gateway.observability import clear_access_log_context, set_access_log_context
 from tusker_gateway.guardrails import run_guard_pipeline
 from tusker_gateway.passthrough import (
     PassthroughClient,
@@ -6060,7 +6060,11 @@ async def _call_with_pool_fallback(
             if request is not None else {}
         )
         fallback_reason = ""
-        if attempts > 1:
+        # ``attempts`` is refunded on a 429 (a rate limit is not an attempt
+        # at a viable candidate), so it can read 1 on the second dispatch.
+        # ``dispatch_count`` is never refunded and is what actually says
+        # whether the router has already moved on from a failed candidate.
+        if dispatch_count > 1:
             # ``last_error`` is set when the previous attempt failed; the
             # specific reason is captured in the dispatch loop above. We
             # surface a short, safe summary so operators can see *why*
@@ -6213,6 +6217,13 @@ async def _call_with_pool_fallback(
                         provider, model, payload_bytes,
                     )
             _clear_permanently_failed(provider, model)
+            if request is not None:
+                # A later candidate succeeded, so the fault recorded by an
+                # earlier candidate no longer describes this request.  The
+                # setter cannot clear a field (it ignores ``None``), and
+                # leaving it in place stamped status-200 events with another
+                # upstream's failure.
+                clear_access_log_context(request, "failure_class", "error_detail")
             return provider, model, result
         except asyncio.TimeoutError as exc:
             await _close_async_iterator(result)
@@ -8823,6 +8834,15 @@ async def chat_completions_handler(request: web.Request) -> web.Response | web.S
             )
         except (BadRequestError, PayloadTooLargeError) as exc:
             status = exc.code or "bad_request"
+            # A client-side rejection is still a recorded failure.  The
+            # generic provider path below attributes itself; without the
+            # same call here the audit chain held a bare status with no
+            # ``failure_class`` for a request that never reached a provider.
+            set_access_log_context(
+                request,
+                failure_class=exc.code or type(exc).__name__,
+                error_detail=_pool_failure_summary(exc),
+            )
             if stream_resp is not None and stream_stop is not None and stream_hb_task is not None:
                 stream_stop.set()
                 try:
@@ -9397,6 +9417,13 @@ async def _responses_handler_impl(request: web.Request) -> web.Response | web.St
             code="unsupported_streaming",
         )
     except (BadRequestError, PayloadTooLargeError) as exc:
+        # Same attribution as the chat handler: a client-side rejection must
+        # say why in the audit chain instead of leaving a bare status.
+        set_access_log_context(
+            request,
+            failure_class=exc.code or type(exc).__name__,
+            error_detail=_pool_failure_summary(exc),
+        )
         if stream_resp is not None:
             await _write_stream_failure(exc.message, exc.code)
             return stream_resp
