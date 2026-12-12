@@ -24,7 +24,11 @@ from typing import Any, Mapping
 from aiohttp import web
 
 from tusker_gateway.observability import get_access_log_context
-from tusker_gateway.storage import StorageUnavailableError, shared_database
+from tusker_gateway.storage import (
+    StorageUnavailableError,
+    shared_database,
+    widen_epoch_columns_on,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -324,7 +328,7 @@ class AuditLogger:
                     previous_hash TEXT NOT NULL,
                     hash TEXT NOT NULL,
                     payload TEXT NOT NULL,
-                    created_at REAL NOT NULL
+                    created_at DOUBLE PRECISION NOT NULL
                 )
                 """
             )
@@ -340,6 +344,16 @@ class AuditLogger:
                 f"CREATE INDEX IF NOT EXISTS idx_audit_events_type "
                 f"ON {_AUDIT_TABLE} (event_type)"
             )
+            # Idempotent migration for tables created before ``created_at``
+            # was widened. ``REAL`` is single precision on PostgreSQL: at
+            # ~1.7e9 epoch seconds one ulp is 128 s, so every stored event
+            # time was off by up to ±64 s, and the text-protocol read then
+            # rounded it further onto a 100 s grid — the anomaly operators
+            # saw as ``created_at`` disagreeing with the payload timestamp.
+            # Widening float4 → float8 is exact, and the hash chain covers
+            # the payload only, so no chain value changes.
+            if self._db.is_postgres:
+                widen_epoch_columns_on(conn, table=_AUDIT_TABLE)
             cursor = conn.execute(
                 f"SELECT head_hash FROM {_CHAIN_TABLE} WHERE id = 1"
             )

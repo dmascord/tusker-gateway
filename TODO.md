@@ -71,18 +71,29 @@ the optional audit `outcome` filter and cursor paging (#12) — those alter
 fields inside the integrity-chained log and need an operator decision — plus
 the timeout budgets (#8/#11) and catalog advertising of dead routes (#17).
 
-**Still open outside the code:** cards #1–#4 on the Sillage board are already
-fixed (`18fea98`, `cf18821`) but still sit in `todo`, so they should be closed
-to stop them being re-reported.
+**Still open outside the code:** cards #1–#4 on the Sillage board were still
+sitting in `todo` although already fixed (`18fea98`, `cf18821`); they were
+moved to `done` on 2026-12-12 so the nightly review stops re-reporting them.
 
-**Observation for a follow-up card (pre-existing, not changed here):** the
-audit `created_at` column disagrees with the payload's own `timestamp` — on
-2026-12-12 events timestamped `07:35:34Z` were stored with
-`created_at: 1797061000.0` (`07:36:40Z`), ~66 s ahead and quantised to a
-100-second grid, across every row sampled. `since_seconds` therefore windows
-slightly wide rather than narrow, so nothing is hidden; but the column is not
-a trustworthy event time. The write path passes plain `time.time()`, so the
-distortion happens between the insert and the read.
+**Audit `created_at` distortion — root-caused and fixed (2026-12-12):** the
+column disagreed with the payload's own `timestamp` — events stamped
+`07:35:34Z` were read back as `created_at: 1797061000.0`, ~66 s ahead and
+quantised to a 100-second grid, on every row sampled. Cause: the column was
+declared `REAL`, which is **single precision** on PostgreSQL — at ~1.7e9
+epoch seconds one ulp is 128 s, so each stored value was already off by up
+to ±64 s, and psycopg's text-protocol read then rounded the float4 again
+onto a 100 s grid (binary protocol returns the exact float4). Fix: the DDL
+now declares `DOUBLE PRECISION`, and `_ensure_db()` widens an existing
+`real` column with an exact `USING created_at::double precision` cast —
+the hash chain covers the payload only, so no chain value changes. Rows
+written before the migration keep their float4 error (it cannot be
+recovered); everything written after is exact.
+
+The same defect affected **every** epoch column in the shared state
+database — 33 `real` columns across 22 tables, including cooldown
+`until_epoch`, rate-limit `last_refill_at` and the cache / idempotency /
+approval / turn-capture TTLs. `storage.widen_epoch_columns()` now sweeps
+them all once per process at startup; see `docs/postgres-ha-design.md`.
 
 ## Gateway follow-up audit (2026-11-25) — DONE
 

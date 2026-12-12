@@ -162,3 +162,125 @@ def test_disabled_logger_does_not_touch_disk(tmp_path):
     logger = AuditLogger(AuditConfig(path=""))
     assert logger.config.enabled is False
     assert logger._db is None
+
+
+# ---------------------------------------------------------------------------
+# created_at column precision
+# ---------------------------------------------------------------------------
+#
+# ``created_at REAL`` is single precision on PostgreSQL. At ~1.7e9 epoch
+# seconds one ulp is 128 s, so every stored event time was off by up to
+# ±64 s, and psycopg's text-protocol read then rounded it again onto a
+# 100 s grid. Operators saw ``created_at`` disagreeing with the payload's
+# own ``timestamp`` by a minute or two and the column was unusable as an
+# event time. ``DOUBLE PRECISION`` is exact for float64 epoch seconds.
+
+
+class _StubCursor:
+    def __init__(self, rows=()):
+        self._rows = list(rows)
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return list(self._rows)
+
+    def __iter__(self):
+        return iter(self._rows)
+
+
+class _StubConnection:
+    """Just enough of ``DatabaseConnection`` to run ``_ensure_db``."""
+
+    is_postgres = True
+    degraded = False
+
+    def __init__(self, created_at_type: str):
+        self.created_at_type = created_at_type
+        self.statements: list[str] = []
+
+    def execute(self, sql, parameters=()):
+        text = " ".join(str(sql).split())
+        self.statements.append(text)
+        if "information_schema.columns" in text:
+            # The real query filters on ``data_type = 'real'``, so a column
+            # that is already double precision is simply not reported.
+            rows = (
+                [("audit_events", "created_at")]
+                if self.created_at_type == "real"
+                else []
+            )
+            return _StubCursor(rows)
+        if "SELECT head_hash" in text:
+            return _StubCursor([("0" * 64,)])
+        return _StubCursor()
+
+    def commit(self):  # pragma: no cover - parity with the real connection
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class _StubDatabase:
+    is_postgres = True
+
+    def __init__(self, conn: _StubConnection):
+        self._conn = conn
+
+    def connection(self):
+        return self._conn
+
+
+def _ensure_db_with_created_at_type(created_at_type: str) -> _StubConnection:
+    conn = _StubConnection(created_at_type)
+    logger = AuditLogger.__new__(AuditLogger)
+    logger.config = AuditConfig(
+        backend="database",
+        database_path=":memory:",
+        fail_closed=True,
+        hmac_key="audit-secret",
+        retention_days=90,
+    )
+    logger._db = _StubDatabase(conn)
+    logger._ensure_db()
+    return conn
+
+
+def test_audit_table_declares_double_precision_created_at(config):
+    AuditLogger(config)
+
+    import sqlite3
+
+    with sqlite3.connect(config.database_path) as conn:
+        row = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' "
+            "AND name = 'audit_events'"
+        ).fetchone()
+    assert row is not None
+    created_at_line = next(
+        line for line in str(row[0]).splitlines() if "created_at" in line
+    )
+    assert "DOUBLE PRECISION" in created_at_line.upper()
+    assert " REAL " not in f" {created_at_line.upper()} "
+
+
+def test_postgres_schema_widens_a_real_created_at_column():
+    conn = _ensure_db_with_created_at_type("real")
+
+    alters = [s for s in conn.statements if s.startswith("ALTER TABLE")]
+    assert alters, "a single-precision created_at column was never migrated"
+    assert "ALTER COLUMN created_at TYPE double precision" in alters[0]
+    # Widening must be an exact cast: rewriting through a lossy expression
+    # would silently move every existing event time again.
+    assert "USING created_at::double precision" in alters[0]
+
+
+def test_postgres_schema_leaves_a_double_precision_column_alone():
+    conn = _ensure_db_with_created_at_type("double precision")
+
+    assert [s for s in conn.statements if s.startswith("ALTER TABLE")] == []
