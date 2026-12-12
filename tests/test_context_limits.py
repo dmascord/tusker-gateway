@@ -108,6 +108,69 @@ def test_invalid_overrides_are_ignored(monkeypatch):
     assert declared_context_window("mlx-mac", "x") is None
 
 
+def test_derived_tag_inherits_the_untagged_window_declaration(monkeypatch):
+    """A re-published Ollama tag must not read as "undeclared".
+
+    The MLX Mac advertised ``shirdel-coder-9b-claude-fable-5:vision-20261102``
+    after the operator declared the untagged name. Undeclared is worse than a
+    wrong number: such a route is neither filtered in pool selection nor
+    clamped in ``fit_output_budget``, so a 265K-token privacy prompt was
+    admitted onto a 9B local model and pre-filled until the attempt budget
+    expired (req_e17f69b05160bc5b, 2026-12-10).
+    """
+    monkeypatch.setenv(
+        "TUSKER_CONTEXT_WINDOW_OVERRIDES_JSON",
+        json.dumps({"mlx-mac/shirdel-coder-9b-claude-fable-5": 262144}),
+    )
+
+    assert (
+        declared_context_window("mlx-mac", "shirdel-coder-9b-claude-fable-5:vision-20261102")
+        == 262144
+    )
+    assert declared_context_window("mlx-mac", "shirdel-coder-9b-claude-fable-5") == 262144
+
+    body, budget = fit_output_budget(
+        {"max_tokens": 100000},
+        "mlx-mac",
+        "shirdel-coder-9b-claude-fable-5:vision-20261102",
+        200000,
+    )
+    assert budget.window == 262144
+    assert budget.clamped and body["max_tokens"] == 262144 - 200000 - 256
+
+
+def test_declared_tags_never_share_a_window(monkeypatch):
+    """The untagged fallback must not merge two *declared* tags."""
+    monkeypatch.setenv(
+        "TUSKER_CONTEXT_WINDOW_OVERRIDES_JSON",
+        json.dumps({"local-llm/qwen3:4b": 32768, "local-llm": 16384}),
+    )
+    assert declared_context_window("local-llm", "qwen3:4b") == 32768
+    # :7b is a different model; it keeps the provider default, not 32k.
+    assert declared_context_window("local-llm", "qwen3:7b") == 16384
+
+
+def test_namespace_colons_are_not_treated_as_tags(monkeypatch):
+    """``synthetic/hf:org/model`` carries a namespace, not an Ollama tag."""
+    monkeypatch.setenv(
+        "TUSKER_CONTEXT_WINDOW_OVERRIDES_JSON",
+        json.dumps({"synthetic/hf": 4096, "synthetic": 8192}),
+    )
+    assert declared_context_window("synthetic", "hf:org/model") == 8192
+
+
+def test_safety_factor_follows_the_same_tag_fallback(monkeypatch):
+    monkeypatch.setenv(
+        "TUSKER_CONTEXT_SAFETY_FACTOR_JSON",
+        json.dumps({"mlx-mac/shirdel-coder-9b-claude-fable-5": 1.35}),
+    )
+    assert (
+        context_safety_factor("mlx-mac", "shirdel-coder-9b-claude-fable-5:vision-20261102")
+        == 1.35
+    )
+    assert context_safety_factor("mlx-mac", "inkling-2-mini:26b-a5b-nvfp4") == 1.0
+
+
 def test_estimate_counts_tools_images_and_tool_calls():
     text_only = estimate_prompt_tokens([{"role": "user", "content": "x" * 3200}])
     tools = [{"type": "function", "function": {"name": "t", "parameters": {"d": "y" * 3200}}}]

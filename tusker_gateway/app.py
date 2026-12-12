@@ -292,6 +292,9 @@ def create_app() -> web.Application:
     credential_rotators["openai-codex"] = codex_rotator
     app["credential_rotators"] = credential_rotators
     app["codex_rotator"] = codex_rotator
+    # Ranking reads the rotators through this one mapping, which
+    # ConfigRuntime._rebuild_rotators updates in place on every reload.
+    app["pool_manager"].credential_rotators = credential_rotators
     capability_registry = CapabilitiesRegistry(
         provider_keys=config.get("provider_api_keys", {}),
         codex_rotator=codex_rotator,

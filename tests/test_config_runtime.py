@@ -200,6 +200,43 @@ def test_initialize_applies_db_generation_before_startup_consumers(monkeypatch) 
     assert runtime.status()["error"] is None
 
 
+def test_initialize_does_not_commit_generation_when_apply_fails(monkeypatch) -> None:
+    """A failed startup apply must stay retryable.
+
+    ``initialize`` committed the generation *before* ``_apply`` ran, so a
+    rebuild that raised left the pod on the environment fallback while
+    ``_poll`` saw no generation change and never retried. ``_poll`` commits
+    only after a successful apply on purpose; ``initialize`` contradicted it.
+    """
+    _env_state("1")
+    store = _make_store()
+    store.upsert_client_key({"principal": "startup", "tenant": "gateway"})
+    app = _make_app()
+    app["config_store"] = store
+    runtime = ConfigRuntime(app)
+
+    calls: list[int] = []
+    fail_once = {"armed": True}
+
+    def flaky_apply(gen: int) -> None:
+        calls.append(gen)
+        if fail_once["armed"]:
+            fail_once["armed"] = False
+            raise RuntimeError("rotator rebuild failed")
+
+    monkeypatch.setattr(runtime, "_apply", flaky_apply)
+
+    # First startup apply fails: the generation must NOT be committed.
+    assert asyncio.run(runtime.initialize()) is False
+    assert calls == [store.generation]
+    assert runtime._generation == 0
+
+    # The next attempt sees the generation as still unapplied and succeeds.
+    assert asyncio.run(runtime.initialize()) is True
+    assert calls == [store.generation, store.generation]
+    assert runtime._generation == store.generation
+
+
 def test_initialize_keeps_environment_fallback_if_db_is_unavailable(monkeypatch) -> None:
     _env_state("1")
     store = _make_store()

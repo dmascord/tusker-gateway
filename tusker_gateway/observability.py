@@ -118,6 +118,28 @@ def set_access_log_context(request: web.Request, **fields: Any) -> None:
             context[name] = value
 
 
+def clear_access_log_context(request: web.Request, *names: str) -> None:
+    """Drop fields an earlier, failed attempt recorded.
+
+    ``set_access_log_context`` ignores ``None`` so a partial update cannot
+    erase useful context, which means the success path has no way to say
+    "that failure no longer describes this request".  Without an explicit
+    clear, a pool that failed over from candidate A to candidate B recorded
+    B's status-200 event with A's ``failure_class`` and ``error_detail`` --
+    the audit chain then named a provider that never failed the request.
+    """
+    # Same stand-in guard as the setter: context enrichment must never
+    # change routing behaviour.
+    if not hasattr(request, "get"):
+        return
+    context = request.get(_ACCESS_LOG_CONTEXT_KEY)
+    if not isinstance(context, dict):
+        return
+    for name in names:
+        if name in _ACCESS_LOG_FIELDS:
+            context.pop(name, None)
+
+
 def _access_log_context(request: web.Request) -> dict[str, Any]:
     """Return only fields accepted by :meth:`AccessLog.log`."""
     context = request.get(_ACCESS_LOG_CONTEXT_KEY)

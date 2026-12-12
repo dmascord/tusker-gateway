@@ -769,7 +769,12 @@ async def test_codex_has_available_credential_tracks_get_token():
     """The availability predicate must agree with a tokenless ``get_token()``.
 
     Callers use it to skip a request that could only be answered with 401, so
-    it has to mirror every skip ``get_token()`` performs.
+    it has to mirror every skip ``get_token()`` performs - with one deliberate
+    exception: a pool whose every seat is cooling is *available* once per probe
+    interval, because an in-memory quarantine is only a guess about the
+    upstream's quota window and nothing else ever re-reads it (2026-12-10:
+    1h20m of ``503 pool_empty_or_all_cooling`` while all three seats held
+    valid bearers).
     """
     from tusker_gateway.passthrough import CodexTokenRotator
 
@@ -781,8 +786,15 @@ async def test_codex_has_available_credential_tracks_get_token():
     # A refresh token with no access token cannot authenticate anything.
     assert CodexTokenRotator([{"refresh_token": "rt-1"}]).has_available_credential() is False
 
-    # A credential cooling down after a quota 429 is skipped by both paths.
+    # A credential cooling down after a quota 429 is skipped by both paths ...
     pooled.cooldown_credential(pooled.fingerprint("tok-a"), 60.0)
+    assert pooled.has_available_credential("gpt-5.6-luna") is False
+    assert await pooled.get_token(model="gpt-5.6-luna") is None
+    # ... so the last seat may be probed once the interval elapses, and then
+    # the pool backs off again instead of hammering a real quota window.
+    pooled._pool_probe_at = 0.0
+    assert pooled.has_available_credential("gpt-5.6-luna") is True
+    assert await pooled.get_token(model="gpt-5.6-luna") == "tok-a"
     assert pooled.has_available_credential("gpt-5.6-luna") is False
     assert await pooled.get_token(model="gpt-5.6-luna") is None
 
@@ -1991,3 +2003,60 @@ async def test_codex_expired_seat_with_store_fails_before_sending_request(
     assert excinfo.value.code == "oauth_credential_unavailable"
     assert excinfo.value.upstream_status == 503
     assert mock_http.request.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_codex_pool_429_is_not_downgraded_to_a_503(
+    mock_http, quality_db, monkeypatch,
+):
+    """A cooled pool that answers 429 must report 429, not "pool empty".
+
+    The fail-fast guard at the top of the retry loop converted every
+    exhausted-attempt state into ``503 oauth_credential_unavailable``. A
+    client backs off on a 429 with its Retry-After; a 503 reads as a gateway
+    fault and is retried straight back into the same quota window.
+    """
+    from tusker_gateway.errors import RateLimitError
+    from tusker_gateway.passthrough import CodexTokenRotator
+
+    rotator = CodexTokenRotator(
+        [
+            {"label": "codex-1", "access_token": "access-0", "account_user_id": "user-0"},
+            {"label": "codex-2", "access_token": "access-1", "account_user_id": "user-1"},
+        ],
+        provider="openai-codex",
+    )
+    for index in range(2):
+        rotator.cooldown_credential(rotator.fingerprint(f"access-{index}"), 3600.0)
+    # The quarantines are older than one probe interval, so a probe is due.
+    rotator._pool_probe_at = 0.0
+
+    client = PassthroughClient(
+        _base_config(), quality_db, mock_http,
+        credential_rotators={"openai-codex": rotator},
+    )
+    response = MagicMock()
+    response.release = MagicMock()
+    mock_http.request = AsyncMock(return_value=response)
+    monkeypatch.setattr(
+        client,
+        "_check_response",
+        AsyncMock(
+            side_effect=RateLimitError(
+                "quota exceeded", headers={"retry-after": "1800"}
+            )
+        ),
+    )
+
+    with pytest.raises(RateLimitError):
+        await client._chat_codex(
+            provider="openai-codex",
+            model="gpt-6-luna",
+            messages=[{"role": "user", "content": "hello"}],
+            stream=False,
+            api_key=None,
+        )
+
+    # One probe was spent on the cooled pool, then the route's own verdict was
+    # kept instead of being replaced by an empty-pool 503.
+    assert mock_http.request.await_count == 1

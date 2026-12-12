@@ -145,6 +145,25 @@ The observable quality contract is:
 `Retry-After` and recognizes semantic windows such as hourly, daily, and weekly
 limits, subject to the configured cap.
 
+Windows the gateway *infers* are capped separately from windows the upstream
+*stated*. The bare words `week` and `month` used to return 7 and 30 days
+verbatim, and because a non-model-scoped provider mirrors a model's window
+provider-wide, one such response removed every route on that provider for a
+month with nothing ever re-probed to find the quota had reset. Inferred
+windows now stop at `TUSKER_QUOTA_KEYWORD_COOLDOWN_SECS` (default 86400), and
+the provider-wide mirror of a model-scoped window stops at
+`TUSKER_PROVIDER_WIDE_COOLDOWN_CAP_SECS` (default 86400) while the exhausted
+route itself keeps the stated length. Explicit `Retry-After` headers, parsed
+reset dates and the prose/compound duration parser are left at their full
+length — those are the upstream telling us when to come back.
+
+The same ceilings apply to what `PersistentCooldownStore` writes: the
+provider-wide row it mirrors from a model's window is capped at persist time,
+otherwise hydration after a restart would restore the full quarantine the
+in-memory tracker had already shortened. An explicitly provider-wide window
+(`model=""`, for example the failure circuit) is a statement and keeps its
+length.
+
 Provider-stated windows are read in both prose ("try again in 15 days") and
 compact form. The compact parser understands `ms`, `s`, `m`, `h` and `d`, and
 components may be space-separated (`15d 8h`), so a monthly quota window is

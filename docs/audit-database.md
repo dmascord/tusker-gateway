@@ -109,8 +109,10 @@ curl -s -H "Authorization: Bearer $TUSKER_GATEWAY_API_KEY" \
 ```
 
 Query parameters: `event_type` (default `gateway.request`), `since_seconds`
-(default 86400), `status_min` (e.g. 400 for failures) and `limit` (default
-200, max 1000). The response is
+(default 86400), `status_min` (e.g. 400 for failures), `limit` (default
+200, max 1000), `failed_only` (`1`/`true` for every recorded failure
+regardless of status) and `failure_class` (one fault class, e.g.
+`rate_limit_exceeded`). The response is
 `{"events": [...], "count": n, "window": {...}, "scan": {...}}` and each
 event carries its `sequence`, `request_id`, `created_at` and the bounded
 payload the logger stored.
@@ -145,6 +147,17 @@ appeared to have never occurred, and its visibility slid forward as more
 traffic arrived. When the scan stops with rows still inside the window,
 `truncated` is `true` so the caller can distinguish a partial view from a
 complete one.
+
+`status_min` still cannot see every failure. A provider failure that happens
+after the HTTP 200 has been committed — a stream that dies mid-flight, an
+upstream error frame after the headers — is stored with `status: 200` and a
+populated `failure_class` / `stream_error`. On the live gateway that was 93
+of 170 provider failures, so `status_min=400` hid roughly half of them from
+the one query an operator (or an unattended diagnostic agent) is told to run.
+`failed_only=1` matches every event that records a failure however the
+status reads, and `failure_class=<class>` narrows to one fault class across
+statuses. Both are read-side filters only: nothing about the stored payload,
+the `outcome` column or the integrity chain changes.
 
 ## Attributing a rejection
 

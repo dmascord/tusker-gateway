@@ -1752,7 +1752,9 @@ async def admin_audit_events(request: web.Request) -> web.Response:
 
     Query parameters: ``event_type`` (default ``gateway.request``),
     ``since_seconds`` (default 86400), ``status_min`` (e.g. 400 for failures),
-    and ``limit`` (default 200, max 1000).
+    ``limit`` (default 200, max 1000), ``failed_only`` (``1``/``true`` to
+    match every recorded failure regardless of status) and ``failure_class``
+    (one fault class, e.g. ``rate_limit_exceeded``).
     """
     from tusker_gateway.audit import AuditLogger, load_audit_config_from_env
 
@@ -1768,6 +1770,10 @@ async def admin_audit_events(request: web.Request) -> web.Response:
     since = _capture_since_seconds(request, default=86_400.0)
     status_min = _int_query(request, "status_min", default=0)
     limit = _capture_limit(request)
+    failed_only = (request.query.get("failed_only") or "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+    failure_class = (request.query.get("failure_class") or "").strip()
 
     events, scan = AuditLogger.query_db(
         config,
@@ -1775,6 +1781,8 @@ async def admin_audit_events(request: web.Request) -> web.Response:
         since_seconds=since,
         limit=limit,
         status_min=status_min,
+        failed_only=failed_only,
+        failure_class=failure_class,
     )
     return web.json_response({
         "events": events,
@@ -1784,6 +1792,8 @@ async def admin_audit_events(request: web.Request) -> web.Response:
             "since_seconds": since,
             "status_min": status_min,
             "limit": limit,
+            "failed_only": failed_only,
+            "failure_class": failure_class,
         },
         # The status filter runs in Python, so the scan pages backwards
         # through the window rather than stopping at the newest rows.  These

@@ -20,6 +20,7 @@ from tusker_gateway.cooldown import (
     Cooldown,
     CooldownTracker,
     MAX_COOLDOWN_SECS,
+    provider_wide_cooldown_cap,
 )
 from tusker_gateway.storage import shared_database
 
@@ -112,7 +113,15 @@ class PersistentCooldownStore:
             # CooldownTracker enforces in memory so a restart cannot
             # immediately probe every model in a quota-exhausted provider.
             if not model or provider.lower() not in MODEL_SCOPED_COOLDOWN_PROVIDERS:
-                self._upsert_provider(conn, provider, until_epoch, now)
+                mirror_until = until_epoch
+                if model:
+                    # Mirror of one model's window, not a window the upstream
+                    # stated provider-wide: cap it exactly as the in-memory
+                    # tracker does, or a restart would restore the uncapped
+                    # provider-wide quarantine the tracker had already
+                    # shortened.
+                    mirror_until = now + min(seconds, provider_wide_cooldown_cap())
+                self._upsert_provider(conn, provider, mirror_until, now)
             conn.commit()
         logger.debug('persisted cooldown %s/%s for %.0fs', provider, model, seconds)
 

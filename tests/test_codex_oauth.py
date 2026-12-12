@@ -1052,6 +1052,84 @@ async def test_rotator_adopts_store_credential_while_refresh_cooldown_active(
     assert 0 not in rotator._refresh_failed_until
 
 
+@pytest.mark.asyncio
+async def test_empty_pool_hydrates_from_the_store():
+    """An empty rotator must read the store, not answer 503 forever.
+
+    Rotators are built from ``app["config"]`` before the database snapshot is
+    applied, so a pool kept only in the config store starts empty. Only a
+    config *generation change* rebuilds it, and a steady database never
+    produces one, so without hydration the empty-pool guard answers ``503 no
+    usable OAuth credential`` for the life of the pod.
+    """
+    from tusker_gateway.passthrough import CodexTokenRotator
+
+    live = {
+        "label": "codex-1",
+        "account_user_id": "user-1",
+        "access_token": "live-access",
+        "refresh_token": "live-refresh",
+        "expires_at_ms": int((time.time() + 604800) * 1000),
+    }
+    rotator = CodexTokenRotator(
+        [],
+        http_client=object(),
+        provider="openai-codex",
+        load_credentials=lambda _provider: [dict(live)],
+    )
+
+    assert rotator.hydrate_needed() is True
+    # The pre-hydration state is exactly what the request path rejected on.
+    assert rotator.has_available_credential("gpt-6-luna") is False
+
+    assert await rotator.hydrate_from_store() is True
+    assert rotator.size == 1
+    assert rotator.has_available_credential("gpt-6-luna") is True
+    # Once loaded, no further store reads are needed.
+    assert rotator.hydrate_needed() is False
+
+
+@pytest.mark.asyncio
+async def test_hydration_backs_off_when_the_store_is_empty():
+    """A genuinely empty store must not turn every request into a DB read."""
+    from tusker_gateway.passthrough import CodexTokenRotator
+
+    calls: list[str] = []
+
+    def loader(provider: str) -> list[dict[str, Any]]:
+        calls.append(provider)
+        return []
+
+    rotator = CodexTokenRotator(
+        [],
+        http_client=object(),
+        provider="openai-codex",
+        load_credentials=loader,
+    )
+
+    assert await rotator.hydrate_from_store() is False
+    assert rotator.hydrate_needed() is False
+    assert await rotator.hydrate_from_store() is False
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_hydration_leaves_copilot_pools_alone():
+    """Copilot authenticates from long-lived PATs, not rotating seats."""
+    from tusker_gateway.passthrough import CodexTokenRotator
+
+    rotator = CodexTokenRotator(
+        [],
+        http_client=object(),
+        provider="github-copilot",
+        load_credentials=lambda _provider: [{"token": "pat"}],
+    )
+
+    assert rotator.hydrate_needed() is False
+    assert await rotator.hydrate_from_store() is False
+    assert rotator.size == 0
+
+
 def test_has_available_credential_allows_adoption_during_refresh_cooldown():
     """A cooled-down expired seat stays selectable while a store is wired.
 
@@ -1223,3 +1301,264 @@ async def test_admin_reset_clears_refresh_failure_cooldown(
 
     assert rotator.clear_credential_cooldown("codex-1") is True
     assert 0 not in rotator._refresh_failed_until
+
+
+@pytest.mark.asyncio
+async def test_fully_cooled_pool_probes_one_seat_instead_of_answering_503(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A quarantined pool must re-probe, not report itself empty for hours.
+
+    Every cooldown here is in-memory and nothing else re-reads it: a quota
+    window that reset early, or a 429 parsed with an over-long duration, held
+    the whole pool out of rotation until an operator reset it or the pod
+    restarted. On 2026-12-10 that was 1h20m of ``503 no usable OAuth
+    credential`` while all three seats held valid bearers.
+    """
+    from tusker_gateway.passthrough import CodexTokenRotator
+
+    rotator = CodexTokenRotator(
+        [
+            {"label": "codex-1", "access_token": "access-0", "account_user_id": "user-0"},
+            {"label": "codex-2", "access_token": "access-1", "account_user_id": "user-1"},
+            {"label": "codex-3", "access_token": "access-2", "account_user_id": "user-2"},
+        ],
+        provider="openai-codex",
+    )
+    for index in range(3):
+        rotator.cooldown_credential(rotator.fingerprint(f"access-{index}"), 3600.0)
+
+    # A quarantine this fresh is not probed by the request that recorded it.
+    assert rotator.has_available_credential("gpt-6-luna") is False
+    assert await rotator.get_token(model="gpt-6-luna") is None
+
+    # Once the probe interval elapses the pool is attemptable again: one probe
+    # is due instead of another 503.
+    rotator._pool_probe_at = 0.0
+    assert rotator.has_available_credential("gpt-6-luna") is True
+    with caplog.at_level("INFO", logger="tusker_gateway.passthrough"):
+        assert await rotator.get_token(model="gpt-6-luna") == "access-0"
+
+    assert "oauth pool probe" in caplog.text
+    assert "reason=credential_cooling" in caplog.text
+
+    # The probe is spent: the pool backs off instead of hammering the window.
+    assert rotator.has_available_credential("gpt-6-luna") is False
+    assert await rotator.get_token(model="gpt-6-luna") is None
+
+    # After the interval another seat may be tried, so a stale quarantine
+    # costs one upstream call per interval rather than the whole request.
+    rotator._pool_probe_at = 0.0
+    assert await rotator.get_token(model="gpt-6-luna") == "access-0"
+
+
+@pytest.mark.asyncio
+async def test_pool_probe_never_spends_an_expired_bearer_or_dead_refresh() -> None:
+    """Only a live bearer is probed; a dead seat waits for re-enrollment.
+
+    Replaying a rejected refresh token - or forwarding an expired bearer -
+    cannot recover anything, so an all-dead pool must fail fast and say why.
+    """
+    from tusker_gateway.passthrough import CodexTokenRotator
+
+    rotator = CodexTokenRotator(
+        [
+            {
+                "label": "codex-1",
+                "access_token": "expired-access",
+                "refresh_token": "dead-refresh",
+                "expires_at_ms": int((time.time() - 60) * 1000),
+            }
+        ],
+        provider="openai-codex",
+    )
+    rotator._refresh_failed_until[0] = time.time() + 86400
+    rotator._refresh_failed_reason[0] = "permanent"
+
+    assert rotator.has_available_credential("gpt-6-luna") is False
+    assert await rotator.get_token(model="gpt-6-luna") is None
+
+    reason, retry_after, detail = rotator.unavailable_reason("gpt-6-luna")
+    assert reason == "all_credentials_need_reenrollment"
+    assert retry_after is None
+    assert "codex-1:refresh_token_rejected" in detail
+
+
+@pytest.mark.asyncio
+async def test_successful_call_clears_the_seats_quarantine() -> None:
+    """A call the upstream accepted disproves the cooldown it was under."""
+    from tusker_gateway.passthrough import CodexTokenRotator
+
+    rotator = CodexTokenRotator(
+        [
+            {
+                "label": "codex-1",
+                "access_token": "access-0",
+                "account_user_id": "user-0",
+            }
+        ],
+        provider="openai-codex",
+    )
+    fingerprint = rotator.fingerprint("access-0")
+    identity = rotator._credential_identity(rotator._creds[0], "access-0")
+    rotator.cooldown_credential(
+        fingerprint, 3600.0, label="codex-1", identity=identity
+    )
+    rotator._refresh_failed_until[0] = time.time() + 86400
+    rotator._refresh_failed_reason[0] = "permanent"
+
+    assert rotator.credential_available(fingerprint) is False
+
+    rotator.note_credential_success("access-0")
+
+    assert rotator.credential_available(fingerprint) is True
+    assert f"identity:{identity}" not in rotator._credential_cooldowns
+    assert 0 not in rotator._refresh_failed_until
+    assert 0 not in rotator._refresh_failed_reason
+
+
+def test_unavailable_reason_separates_empty_and_cooling_pools() -> None:
+    """One ``pool_empty_or_all_cooling`` bucket hid an hour-long outage."""
+    from tusker_gateway.passthrough import CodexTokenRotator
+
+    assert CodexTokenRotator([]).unavailable_reason("gpt-6-luna")[0] == "pool_empty"
+
+    rotator = CodexTokenRotator(
+        [{"label": "codex-1", "access_token": "access-0"}],
+        provider="openai-codex",
+    )
+    rotator.cooldown_credential(rotator.fingerprint("access-0"), 600.0)
+
+    reason, retry_after, detail = rotator.unavailable_reason("gpt-6-luna")
+    assert reason == "all_credentials_cooling"
+    assert retry_after is not None and 500 < retry_after <= 600
+    assert "codex-1:credential_cooling" in detail
+
+
+def test_oauth_unavailable_error_carries_the_pool_retry_window() -> None:
+    from tusker_gateway.passthrough import _oauth_credentials_unavailable
+
+    exc = _oauth_credentials_unavailable(
+        "openai-codex",
+        "gpt-6-luna",
+        reason="all_credentials_cooling",
+        retry_after_secs=420.4,
+    )
+    assert exc.upstream_status == 503
+    assert exc.code == "oauth_credential_unavailable"
+    assert exc.headers == {"Retry-After": "420"}
+
+
+@pytest.mark.asyncio
+async def test_expired_seat_with_a_store_is_probed_for_a_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rejected refresh token is recoverable only by re-reading the store.
+
+    The 24h permanent cooldown forbade the refresh round trip, and adoption
+    only runs inside it - so after a peer's lost CAS or an operator
+    re-enrollment the seat waited out the full window. The probe re-runs
+    adoption once per interval instead.
+    """
+    import tusker_gateway.codex_oauth as codex_oauth
+    from tusker_gateway.codex_oauth import CodexOAuthError
+    from tusker_gateway.passthrough import CodexTokenRotator
+
+    refresh = AsyncMock(
+        side_effect=CodexOAuthError(
+            "Codex OAuth refresh rejected",
+            status=401,
+            code="refresh_token_reused",
+        )
+    )
+    monkeypatch.setattr(codex_oauth, "refresh_codex_token", refresh)
+
+    rotator = CodexTokenRotator(
+        [
+            {
+                "label": "codex-1",
+                "account_user_id": "user-1",
+                "access_token": "expired-access",
+                "refresh_token": "dead-refresh",
+                "expires_at_ms": int((time.time() - 60) * 1000),
+            }
+        ],
+        http_client=object(),
+        provider="openai-codex",
+        load_credentials=lambda _provider: [],
+    )
+    rotator._persist = MagicMock()
+
+    # The refresh is rejected and the seat is parked; the same request does
+    # not immediately probe it again.
+    assert await rotator.get_token() is None
+    assert refresh.await_count == 1
+    # The probe clock is armed by the failure: retrying now would replay the
+    # rejected refresh token on every request.
+    assert await rotator.get_token() is None
+    assert refresh.await_count == 1
+
+    # Once the interval elapses the seat is retried through adoption.
+    rotator._pool_probe_at = 0.0
+    assert await rotator.get_token() is None
+    assert refresh.await_count == 2
+
+    reason, retry_after, detail = rotator.unavailable_reason("gpt-6-luna")
+    assert reason == "all_credentials_need_reenrollment"
+    assert "codex-1:refresh_token_rejected" in detail
+
+
+@pytest.mark.asyncio
+async def test_long_quarantine_is_probed_hourly_not_every_two_minutes(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A weekly quota window must not cost one upstream 429 per interval.
+
+    Codex answers ``429 usage_limit_reached`` with ``resets_at`` roughly 3.8
+    days out: the seat cannot recover before its own reset, so re-probing it
+    every probe interval only burned calls and log lines. The probe survives
+    as the safety net against a cooldown that was parsed wrongly (the class
+    of failure that made 2026-12-10 an outage), but on an hourly cadence.
+    """
+    from tusker_gateway.passthrough import CodexTokenRotator
+
+    rotator = CodexTokenRotator(
+        [{"label": "codex-1", "access_token": "access-0", "account_user_id": "user-0"}],
+        provider="openai-codex",
+    )
+    rotator.cooldown_credential(rotator.fingerprint("access-0"), 331000.0)
+    wait = rotator._pool_probe_at - time.time()
+    assert 3500.0 <= wait <= 3601.0, wait
+
+    # The probe itself is spent on the cooled seat, and the next one is
+    # scheduled an hour out rather than at the short-window cadence.
+    rotator._pool_probe_at = 0.0
+    with caplog.at_level("INFO", logger="tusker_gateway.passthrough"):
+        assert await rotator.get_token("gpt-6-luna") == "access-0"
+    assert "next_probe_in_s=3600" in caplog.text
+    wait = rotator._pool_probe_at - time.time()
+    assert 3500.0 <= wait <= 3601.0, wait
+
+
+@pytest.mark.asyncio
+async def test_short_quarantine_keeps_the_fast_probe_cadence() -> None:
+    """A window that can clear early is still re-probed at the base cadence.
+
+    The probe exists for the quarantine that was too pessimistic, which is by
+    definition the short one: backing that off would reintroduce the outage.
+    """
+    from tusker_gateway.passthrough import CodexTokenRotator
+
+    rotator = CodexTokenRotator(
+        [{"label": "codex-1", "access_token": "access-0", "account_user_id": "user-0"}],
+        provider="openai-codex",
+    )
+    base = rotator._pool_probe_interval_seconds()
+
+    rotator.cooldown_credential(rotator.fingerprint("access-0"), 300.0)
+    assert rotator._pool_probe_at - time.time() <= base + 1.0
+
+    rotator._pool_probe_at = 0.0
+    assert await rotator.get_token("gpt-6-luna") == "access-0"
+    wait = rotator._pool_probe_at - time.time()
+    assert base - 1.0 <= wait <= base + 1.0, wait
