@@ -109,33 +109,56 @@ already-altered table blocked the request path on *all* replicas
 (including the old image). Postmortem:
 `docs/incidents/2026-12-13-epoch-sweep-startup-wedge.md`.
 
-**Harden the sweep (2026-12-13):** implemented in `9387d74`, then corrected
-after review found the hardening ineffective on real PostgreSQL. The
-catalog `SELECT` opens an implicit transaction on psycopg, so the helper's
-`transaction()` created SAVEPOINTs and each ALTER's `AccessExclusiveLock`
-survived every `RELEASE` until the whole sweep ended — verified live
-(`pg_locks` still showed the lock after `RELEASE SAVEPOINT`), i.e. the
-original lock accumulation was unfixed. `SET LOCAL lock_timeout = 15s`
-unquoted is a PostgreSQL syntax error (`trailing junk after numeric
-literal`), so every ALTER failed and the sweep silently widened nothing;
-and one failed ALTER aborted the entire sweep. The correction: commit the
-catalog transaction up front, then run each table's size guard + ALTER in
-one `BEGIN … COMMIT` transaction with numeric millisecond timeouts
-(`SET LOCAL lock_timeout = 15000`), isolate per-table failures with a
-logged warning, and report skipped tables correctly (they no longer appear
-in the widened list). Dead `execute_ddl` helpers from `9387d74` removed
-(no callers). Regression coverage in `tests/test_storage.py` uses a fake
-raw connection modelling psycopg's implicit-transaction/savepoint state
-machine; the sweep tests fail against the unfixed tree (savepoint nesting,
-invalid timeout SQL, abort-on-failure) and pass against the correction
-(18 passed). `tests/test_storage.py` etc. combined touched-surface run:
-212 passed. Not yet committed/pushed/deployed — the follow-up items below
-remain design decisions, not defects:
+**Harden the sweep — SHIPPED (2026-12-14).** PR #120 (commit `2bcd641`,
+merged as `74d2d75`), image `sha256:b4b048ec…`, manifest pins PR #121
+(`02cfab0`).
+
+The first hardening attempt (`9387d74`) was ineffective on real PostgreSQL
+and was replaced rather than shipped. Review found three defects, each
+reproduced against the production Postgres 16:
+
+1. The catalog `SELECT` opens an implicit transaction on psycopg, so the
+   helper's `transaction()` created SAVEPOINTs and each ALTER's
+   `AccessExclusiveLock` survived every `RELEASE` until the whole sweep
+   ended — verified live (`pg_locks` still showed the lock after
+   `RELEASE SAVEPOINT`), i.e. the original lock accumulation was unfixed.
+2. `SET LOCAL lock_timeout = 15s` unquoted is a PostgreSQL syntax error
+   (`trailing junk after numeric literal`), so every ALTER failed and the
+   sweep silently widened nothing.
+3. One failed ALTER aborted the entire sweep, despite the docstring
+   promising it never raises.
+
+The correction commits the catalog transaction up front, then runs each
+table's size guard **and** `ALTER` inside one `BEGIN … COMMIT` with
+numeric millisecond timeouts (`SET LOCAL lock_timeout = 15000` — bare
+integers, no quoting class of bug), isolates per-table failures with a
+logged warning, and keeps skipped tables out of the widened list. Dead
+`execute_ddl` helpers from `9387d74` removed (no callers).
+
+Regression coverage: `tests/test_storage.py` (18 passed) drives a fake raw
+connection that models psycopg's implicit-transaction/savepoint state
+machine; four of the sweep tests fail against the unfixed tree
+(savepoint nesting, invalid timeout SQL, abort-on-failure, oversized-table
+handling) and pass against the correction. Offline suite green (2489
+passed, 8 skipped).
+
+Live verification after the rollout: `/health` reports `74d2d75`,
+`/ready` reports `status: ok` with no degraded pools, production smoke
+returned HTTP 200, and `k8s/verify-provenance.sh` reports all tracked
+manifests, live Deployments, running pods and `/health` in agreement. The
+corrected sweep was exercised against the live database in the running pod
+on a throwaway schema: `real` → `double precision` with **0**
+`AccessExclusiveLock`s left behind (the schema was dropped afterwards; no
+production table was touched).
+
+Still open, as design decisions rather than defects:
 - Run the sweep as a post-bind background task rather than on the startup
   path (still synchronous today; bounded now, but a slow ALTER still delays
   bind within its 60 s statement timeout).
 - The failed-table warning is the operator signal for manual migration of
   tables the 60 s statement timeout cannot rewrite.
+- Whether `turn_captures` epoch columns needed widening at all (capture
+  TTLs tolerate ±64 s); a size-based exclusion is the principled boundary.
 
 ## Gateway follow-up audit (2026-11-25) — DONE
 
