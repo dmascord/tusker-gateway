@@ -209,6 +209,52 @@ def test_forced_open_probe_reserves_half_open_slot(tmp_breaker_path):
     assert cb._read("openai-codex", "gpt-5.6-luna")["half_open_probe_inflight"] == 1
     assert not cb.check("openai-codex", "gpt-5.6-luna").allowed
 
+def test_restart_recovers_remaining_lease_after_partial_successes(tmp_breaker_path):
+    """One completed and one abandoned probe must not strand the route.
+
+    With half_open_max_probes=2, probe A succeeds (completion decrements the
+    in-flight count to 1) and probe B is abandoned by a restart. The
+    recovery on startup must reopen the breaker so admission is not
+    exhausted (half_open_probes=2 with no lease left would otherwise leave
+    the route stuck in HALF_OPEN forever).
+    """
+    cb = CircuitBreaker(_cfg(
+        tmp_breaker_path,
+        consecutive_failures=1,
+        cooldown_secs=0.02,
+        half_open_max_probes=2,
+    ))
+    cb.record_failure("p", "m")
+    time.sleep(0.05)
+
+    first = cb.check("p", "m")
+    second = cb.check("p", "m")
+    assert first.allowed and second.allowed
+    assert cb._read("p", "m")["half_open_probe_inflight"] == 2
+
+    # Probe A completes; probe B's worker disappears without completing.
+    cb.record_success("p", "m", probe=True, half_open_epoch=first.half_open_epoch)
+    assert cb._read("p", "m")["half_open_probe_inflight"] == 1
+
+    restarted = CircuitBreaker(_cfg(
+        tmp_breaker_path,
+        consecutive_failures=1,
+        cooldown_secs=60,
+        half_open_max_probes=2,
+    ))
+    decision = restarted.check("p", "m")
+    assert not decision.allowed
+    assert decision.state == BreakerState.OPEN, (
+        "an abandoned half-open lease must reopen the breaker, "
+        f"got {decision.state} ({decision.reason})"
+    )
+    row = restarted._read("p", "m")
+    assert row["half_open_probe_inflight"] == 0
+    assert row["half_open_probes"] == 0
+    # The reopen restarted the cooldown, so the route is not probeable yet.
+    assert restarted.is_active("p", "m")
+
+
 def test_success_clears_quota_cooldown_override(tmp_breaker_path):
     cb = CircuitBreaker(_cfg(tmp_breaker_path, consecutive_failures=1, cooldown_secs=0.01))
     cb.record_failure("p", "m", cooldown_secs=0.01)
