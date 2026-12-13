@@ -5683,7 +5683,13 @@ async def _call_with_pool_fallback(
                 activity=activity,
             )
             if breaker is not None:
-                await asyncio.to_thread(breaker.record_success, provider, model)
+                await asyncio.to_thread(
+                    breaker.record_success,
+                    provider,
+                    model,
+                    probe=decision.state == BreakerState.HALF_OPEN,
+                    half_open_epoch=decision.half_open_epoch,
+                )
                 if payload_bytes > 0:
                     await asyncio.to_thread(
                         breaker.record_accepted_payload,
@@ -5705,6 +5711,8 @@ async def _call_with_pool_fallback(
                     provider,
                     model,
                     cooldown_secs=_cooldown_for_exc(timeout_exc),
+                    probe=decision.state == BreakerState.HALF_OPEN,
+                    half_open_epoch=decision.half_open_epoch,
                 )
             _mark_permanently_failed(timeout_exc, provider, model)
             if request is not None:
@@ -5728,6 +5736,8 @@ async def _call_with_pool_fallback(
                     provider,
                     model,
                     cooldown_secs=_cooldown_for_exc(exc),
+                    probe=decision.state == BreakerState.HALF_OPEN,
+                    half_open_epoch=decision.half_open_epoch,
                 )
             if request is not None:
                 set_access_log_context(
@@ -5777,6 +5787,8 @@ async def _call_with_pool_fallback(
                         provider,
                         model,
                         cooldown_secs=_cooldown_for_exc(exc),
+                        probe=decision.state == BreakerState.HALF_OPEN,
+                        half_open_epoch=decision.half_open_epoch,
                     )
             if not request_level:
                 _mark_permanently_failed(exc, provider, model)
@@ -6210,7 +6222,13 @@ async def _call_with_pool_fallback(
                 activity=activity,
             )
             if breaker is not None:
-                await asyncio.to_thread(breaker.record_success, provider, model)
+                await asyncio.to_thread(
+                    breaker.record_success,
+                    provider,
+                    model,
+                    probe=decision.state == BreakerState.HALF_OPEN,
+                    half_open_epoch=decision.half_open_epoch,
+                )
                 if payload_bytes > 0:
                     await asyncio.to_thread(
                         breaker.record_accepted_payload,
@@ -6240,6 +6258,8 @@ async def _call_with_pool_fallback(
                     provider,
                     model,
                     cooldown_secs=_cooldown_for_exc(timeout_exc),
+                    probe=decision.state == BreakerState.HALF_OPEN,
+                    half_open_epoch=decision.half_open_epoch,
                 )
             _mark_permanently_failed(timeout_exc, provider, model)
             last_error = timeout_exc
@@ -6283,6 +6303,8 @@ async def _call_with_pool_fallback(
                     provider,
                     model,
                     cooldown_secs=_cooldown_for_exc(exc),
+                    probe=decision.state == BreakerState.HALF_OPEN,
+                    half_open_epoch=decision.half_open_epoch,
                 )
             internal_failure = _internalize_github_copilot_rate_limit(provider, exc)
             last_error = internal_failure or exc
@@ -6394,6 +6416,8 @@ async def _call_with_pool_fallback(
                         cooldown_secs=_cooldown_for_exc(
                             exc, consecutive_failures=prior_failures
                         ),
+                        probe=decision.state == BreakerState.HALF_OPEN,
+                        half_open_epoch=decision.half_open_epoch,
                     )
             if not request_level:
                 _mark_permanently_failed(exc, provider, model)
