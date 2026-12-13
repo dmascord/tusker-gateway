@@ -51,7 +51,7 @@ class QualityDB:
         # handle invalidates every handle's cache at once.
         self._revision_key = (self._db.target, "model_quality")
         self._rank_cache: dict[
-            tuple[tuple[str, str], ...],
+            frozenset[tuple[str, str]],
             tuple[int, float, dict[tuple[str, str], float], dict[tuple[str, str], int], float],
         ] = {}
 
@@ -382,8 +382,12 @@ class QualityDB:
         short window. Selection ranks the same pool repeatedly within a
         request's fallback chain and across requests, so per-candidate
         queries and repeat round trips are avoidable. The cache is keyed by
-        the candidate list and dropped whenever the store reports a write,
-        so a recorded outcome or a prune is reflected immediately.
+        the *set* of candidates, and a request whose candidate set is a
+        subset of a cached one reuses that entry: failover selection drops
+        one route per failed attempt, so an exact-list key would re-read the
+        store on every attempt after the first. Entries are dropped whenever
+        the store reports a write, so a recorded outcome or a prune is
+        reflected immediately.
         """
         if not candidates:
             return []
@@ -391,8 +395,21 @@ class QualityDB:
         now = time.monotonic()
         wall_now = time.time()
         revision = state_revision(*self._revision_key)
-        cache_key = tuple(pairs)
+        cache_key = frozenset(pairs)
         cached = self._rank_cache.get(cache_key)
+        if cached is None:
+            # Failover selection removes candidates after each failed route,
+            # so an exact-key cache always misses on attempt 2+. Reuse the
+            # smallest cached superset instead of re-reading quality rows and
+            # recent failures for every smaller candidate set: the per-pair
+            # values are identical regardless of which other candidates are
+            # being ranked this round.
+            candidates_keys = [
+                key for key in self._rank_cache
+                if cache_key <= key
+            ]
+            if candidates_keys:
+                cached = self._rank_cache[min(candidates_keys, key=len)]
         raw_scores: dict[tuple[str, str], float] | None = None
         recent_failures: dict[tuple[str, str], int] = {}
         if cached is not None and cached[0] == revision:
