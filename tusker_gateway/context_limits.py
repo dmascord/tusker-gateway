@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from functools import lru_cache
 from pathlib import Path
 import threading
 from dataclasses import dataclass
@@ -61,10 +62,9 @@ def min_output_tokens() -> int:
     """Smallest output budget worth sending a request for."""
     return _env_int("TUSKER_MIN_OUTPUT_TOKENS", _DEFAULT_MIN_OUTPUT_TOKENS)
 
-
-def _context_window_overrides() -> dict[str, int]:
-    """Parse ``TUSKER_CONTEXT_WINDOW_OVERRIDES_JSON`` (read per call for hot reload)."""
-    raw = os.environ.get("TUSKER_CONTEXT_WINDOW_OVERRIDES_JSON", "").strip()
+@lru_cache(maxsize=8)
+def _parse_context_window_overrides(raw: str) -> dict[str, int]:
+    """Parse one env value; the raw-string cache preserves live reloads."""
     if not raw:
         return {}
     try:
@@ -85,8 +85,19 @@ def _context_window_overrides() -> dict[str, int]:
     return parsed
 
 
+def _context_window_overrides() -> dict[str, int]:
+    """Parse overrides once per distinct env value, while allowing hot reload."""
+    raw = os.environ.get("TUSKER_CONTEXT_WINDOW_OVERRIDES_JSON", "").strip()
+    return dict(_parse_context_window_overrides(raw))
+
+
+@lru_cache(maxsize=4096)
 def _route_key(value: str) -> str:
-    """Normalize a route key; Ollama's implicit ``:latest`` tag is optional."""
+    """Normalize a route key; Ollama's implicit ``:latest`` tag is optional.
+
+    Called once per candidate route per lookup, so the normalization is
+    memoized. The mapping is pure, so caching it cannot change behavior.
+    """
     value = value.strip().lower()
     return value[: -len(":latest")] if value.endswith(":latest") else value
 
@@ -186,6 +197,12 @@ _BUILTIN_MODEL_CONTEXT_WINDOWS: tuple[tuple[str, int], ...] = (
     ("moonshot", 262_144),
     ("deepseek", 128_000),
     ("qwen", 131_072),
+)
+
+# The built-in model prefixes are matched on every lookup, and normalizing
+# each of them per call was measurable in pool selection. Normalize once.
+_BUILTIN_MODEL_CONTEXT_WINDOWS_NORMALIZED: tuple[tuple[str, int], ...] = tuple(
+    (_route_key(prefix), window) for prefix, window in _BUILTIN_MODEL_CONTEXT_WINDOWS
 )
 
 # Published windows come from provider catalogs/model metadata; learned
@@ -485,8 +502,7 @@ def _builtin_context_window(provider: str, model: str) -> int | None:
         )
     value = _BUILTIN_PROVIDER_CONTEXT_WINDOWS.get(pkey)
     mkey = _route_key(model)
-    for prefix, window in _BUILTIN_MODEL_CONTEXT_WINDOWS:
-        prefix_key = _route_key(prefix)
+    for prefix_key, window in _BUILTIN_MODEL_CONTEXT_WINDOWS_NORMALIZED:
         if mkey == prefix_key or mkey.startswith(prefix_key + "-") or mkey.startswith(prefix_key + "."):
             if value is None or window > value:
                 value = window
@@ -631,14 +647,9 @@ def required_context_tokens(
     return int(widened) + min_output_tokens() + _DEFAULT_SAFETY_TOKENS
 
 
-def _context_safety_factors() -> dict[str, float]:
-    """Parse ``TUSKER_CONTEXT_SAFETY_FACTOR_JSON`` (read per call for hot reload).
-
-    Keys are ``provider`` or ``provider/model``; values widen the prompt
-    estimate for that route. Operator-tunable so a measured estimate error
-    can be corrected without a code change.
-    """
-    raw = os.environ.get("TUSKER_CONTEXT_SAFETY_FACTOR_JSON", "").strip()
+@lru_cache(maxsize=8)
+def _parse_context_safety_factors(raw: str) -> dict[str, float]:
+    """Parse one env value; the raw-string cache preserves live reloads."""
     if not raw:
         return {}
     try:
@@ -657,6 +668,17 @@ def _context_safety_factors() -> dict[str, float]:
         if factor > 1.0:
             parsed[_route_key(str(key))] = factor
     return parsed
+
+
+def _context_safety_factors() -> dict[str, float]:
+    """Parse safety factors once per distinct env value, allowing hot reload.
+
+    Keys are ``provider`` or ``provider/model``; values widen the prompt
+    estimate for that route. Operator-tunable so a measured estimate error
+    can be corrected without a code change.
+    """
+    raw = os.environ.get("TUSKER_CONTEXT_SAFETY_FACTOR_JSON", "").strip()
+    return dict(_parse_context_safety_factors(raw))
 
 
 def context_safety_factor(provider: str, model: str) -> float:

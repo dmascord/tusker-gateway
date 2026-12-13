@@ -389,6 +389,45 @@ def test_quality_rank_caches_repeated_reads(monkeypatch):
         assert executed, "a recorded outcome must invalidate the cache"
 
 
+def test_quality_rank_reuses_cache_for_failover_subsets(monkeypatch):
+    """Failover selection drops one route per attempt; the cache must hold.
+
+    Pool selection excludes the route that just failed before ranking the
+    next attempt, so the candidate *set* shrinks on every attempt while the
+    per-route quality values and recent-failure counts stay the same.
+    Keying the cache on the exact list made every attempt after the first
+    re-read the store.
+    """
+    from tusker_gateway import storage
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db = QualityDB(os.path.join(tmpdir, "test.db"))
+        for index in range(5):
+            db.record(f"p{index}", "m1", True, 100.0)
+        candidates = [(f"p{index}", "m1") for index in range(5)]
+
+        executed: list[str] = []
+        real_execute = storage.DatabaseConnection.execute
+
+        def counting_execute(self, sql, parameters=()):
+            executed.append(sql)
+            return real_execute(self, sql, parameters)
+
+        monkeypatch.setattr(storage.DatabaseConnection, "execute", counting_execute)
+        db.rank(candidates)
+        assert executed, "first rank must read the store"
+
+        excluded: set[tuple[str, str]] = set()
+        for attempt in range(4):
+            executed.clear()
+            remaining = [c for c in candidates if c not in excluded]
+            db.rank(remaining)
+            assert executed == [], (
+                f"attempt {attempt} re-read the store for a smaller candidate set"
+            )
+            excluded.add(candidates[attempt])
+
+
 def test_quality_rank_cache_never_hides_window_expiry(monkeypatch):
     """A cached penalty must expire with the recent-failure window."""
     from tusker_gateway import quality as quality_module

@@ -231,7 +231,7 @@ follow-up release:**
   backup pod. The dump hung at 0 bytes until the pod label was added to the
   policy in `k8s/gateway-postgres.yaml`.
 
-## Quality-ranking selection bottleneck (2026-11-20)
+## Quality-ranking selection bottleneck (2026-11-20) — FIXED, re-measured 2026-12-14
 
 Bounded local profiling found `QualityDB.rank()` dominates selection after the
 model-capability snapshot cache: with 361 eligible candidates, 40 plain selects
@@ -241,10 +241,56 @@ The profiler attributed 1.587 s of 1.930 s total across 30 selects to
 `QualityDB.rank()`, including 6,000 `get_quality()` and 6,000
 `_recent_failure_count()` calls, each opening a database connection and issuing
 a query. Production uses PostgreSQL pooling rather than local SQLite, so these
-absolute timings are not production latency; the per-candidate query pattern is
-still the next measured bottleneck. Candidate fix: add one bulk ranking query
-for the selected candidate set, including recent failure counts, then preserve
-the existing score and tie-breaking semantics with regression coverage.
+absolute timings are not production latency.
+
+**The bulk query this entry proposed already shipped** in PR #72 (`bb6ee39`,
+`e30a126`, 2026-11-21 — one day after this profiling run): a chunked `VALUES`
+CTE joined against `model_quality` and `model_events`, plus a short TTL rank
+cache. It was recorded as fixed in `docs/resilience-performance-assessment.md`.
+Re-measured against the production Postgres on 2026-12-14, the bulk query is
+index-driven and cheap (quality rows 0.58 ms, recent-failure counts 2.9 ms
+with `idx_model_events_recent_failures`), and plain `select()` is 0.13–2.19 ms
+across the four pools. There was never an N+1 query pattern to remove.
+
+**The real defect the measurement exposed (fixed 2026-12-14):** the rank cache
+was keyed on the *exact* candidate list, but pool selection excludes the route
+that just failed before ranking the next attempt, so the candidate set shrinks
+on every failover attempt and the key never matched again. Every attempt after
+the first re-read the store. The cache is now keyed on the candidate *set* and
+reuses the smallest cached superset, so a failover chain reads once.
+
+Measured on the live database, 25 failover-shaped selects over the four pools,
+counting every store query from before the *first* rank (the cold read is
+required — the first rank of a pool has no cache entry to reuse):
+
+| | deployed | fixed |
+|---|---|---|
+| cold first select | 32–45 ms, 5 store queries | 22–27 ms, 5 store queries |
+| warm failover chain (25 selects) | 179.8–197.5 ms | 48.8–50.6 ms |
+| warm median select | 6.81–6.97 ms | 0.89–1.03 ms |
+| warm store queries | 48 | **10** |
+
+The 10 remaining queries are **not** extra quality reads: each pool ranks a
+different candidate set, so `premium`, `privacy` and `swarm` each need their
+own first read — one quality-bulk plus one failure-bulk query — and three
+capability-evidence lookups remain. The `code` pool, whose cold select filled
+the cache, then ran its whole 8-attempt failover chain with **0** store
+queries. The deployed code re-read the store on every attempt of every pool
+(48 queries for the same 25 selects).
+
+**Context-window resolution was the other half of the cost** (36% of
+selection time in the profile: 2,320 `declared_context_window` calls and
+77,960 `_route_key` calls per 160 selects). The override and safety-factor
+JSON was re-parsed for every candidate lookup, and the built-in model prefixes
+were re-normalized on every call. Both are now parsed/normalized once per
+distinct env value and once at import, with the raw env string as the cache
+key so the per-request hot-reload contract is unchanged (the learned and
+published window registries are still read live per call).
+
+Regression coverage: `tests/test_quality.py` gains a failover-subset cache
+test, `tests/test_context_limits.py` gains hot-reload tests for both env
+values and a parse-once test. Both new behavioural tests fail against the
+unfixed tree. Offline suite green (2493 passed, 8 skipped).
 
 ## Pool-selection latency and live provenance drift (2026-11-20)
 

@@ -108,6 +108,60 @@ def test_invalid_overrides_are_ignored(monkeypatch):
     assert declared_context_window("mlx-mac", "x") is None
 
 
+def test_context_overrides_reload_when_the_env_value_changes(monkeypatch):
+    """The parse cache must not pin a stale operator override.
+
+    The overrides are read from the environment on every lookup so a
+    config hot reload takes effect without a restart; caching the parse
+    must key on the raw value, not on the environment variable's identity.
+    """
+    monkeypatch.setenv(
+        "TUSKER_CONTEXT_WINDOW_OVERRIDES_JSON",
+        json.dumps({"mlx-mac": 32768}),
+    )
+    assert declared_context_window("mlx-mac", "qwen3.8-27b") == 32768
+
+    monkeypatch.setenv(
+        "TUSKER_CONTEXT_WINDOW_OVERRIDES_JSON",
+        json.dumps({"mlx-mac": 65536}),
+    )
+    assert declared_context_window("mlx-mac", "qwen3.8-27b") == 65536
+
+    monkeypatch.delenv("TUSKER_CONTEXT_WINDOW_OVERRIDES_JSON")
+    assert declared_context_window("mlx-mac", "qwen3.8-27b") != 65536
+
+
+def test_context_safety_factor_reloads_when_the_env_value_changes(monkeypatch):
+    monkeypatch.setenv("TUSKER_CONTEXT_SAFETY_FACTOR_JSON", json.dumps({"mlx-mac": 1.35}))
+    assert context_safety_factor("mlx-mac", "qwen3.8-27b") == 1.35
+
+    monkeypatch.setenv("TUSKER_CONTEXT_SAFETY_FACTOR_JSON", json.dumps({"mlx-mac": 1.5}))
+    assert context_safety_factor("mlx-mac", "qwen3.8-27b") == 1.5
+
+    monkeypatch.setenv("TUSKER_CONTEXT_SAFETY_FACTOR_JSON", "{not json")
+    assert context_safety_factor("mlx-mac", "qwen3.8-27b") == 1.0
+
+
+def test_context_override_parsing_happens_once_per_env_value(monkeypatch):
+    """Parsing the override JSON per candidate was a selection hot spot.
+
+    The overrides are consulted once per candidate route, so re-parsing the
+    JSON for every lookup made context resolution the most expensive part
+    of pool selection. The parse is cached per distinct raw value, which
+    keeps the hot-reload contract intact.
+    """
+    monkeypatch.setenv(
+        "TUSKER_CONTEXT_WINDOW_OVERRIDES_JSON",
+        json.dumps({"mlx-mac": 32768}),
+    )
+    context_limits._parse_context_window_overrides.cache_clear()
+    for _ in range(50):
+        declared_context_window("mlx-mac", "qwen3.8-27b")
+    info = context_limits._parse_context_window_overrides.cache_info()
+    assert info.misses == 1, f"override JSON parsed {info.misses} times for one value"
+    assert info.hits >= 49
+
+
 def test_derived_tag_inherits_the_untagged_window_declaration(monkeypatch):
     """A re-published Ollama tag must not read as "undeclared".
 
