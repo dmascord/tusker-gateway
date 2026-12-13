@@ -612,48 +612,117 @@ def shared_database(
 _EPOCH_COLUMN_SUFFIXES = ("_at", "_epoch", "_until")
 _EPOCH_COLUMN_NAMES = frozenset({"period_start"})
 
+# The sweep runs *while the gateway serves*, so it is bounded on three
+# sides: one transaction per rewritten table (an AccessExclusiveLock dies
+# with its own commit), a lock/statement timeout (a busy or slow rewrite
+# fails fast instead of parking the request path behind it), and a table
+# size guard (a multi-gigabyte rewrite is skipped with an actionable
+# warning rather than attempted).  See
+# docs/incidents/2026-12-13-epoch-sweep-startup-wedge.md.
+_DEFAULT_EPOCH_WIDEN_MAX_TABLE_BYTES = 100 * 1024 * 1024
+# Milliseconds: ``SET lock_timeout`` accepts bare integers unambiguously,
+# while unit-suffixed strings are only valid quoted.
+_EPOCH_WIDEN_LOCK_TIMEOUT_MS = 15_000
+_EPOCH_WIDEN_STATEMENT_TIMEOUT_MS = 60_000
+
+
+def epoch_widen_max_table_bytes() -> int:
+    """Size guard for the sweep, in bytes (``<= 0`` disables it).
+
+    ``TUSKER_EPOCH_WIDEN_MAX_TABLE_BYTES`` overrides the default so an
+    operator can widen the guard — or switch it off to keep retrying a large
+    table under the statement timeout — without a rebuild.
+    """
+    raw = os.environ.get("TUSKER_EPOCH_WIDEN_MAX_TABLE_BYTES", "").strip()
+    if not raw:
+        return _DEFAULT_EPOCH_WIDEN_MAX_TABLE_BYTES
+    try:
+        return int(raw)
+    except ValueError:
+        _LOGGER.warning(
+            "invalid TUSKER_EPOCH_WIDEN_MAX_TABLE_BYTES=%r; using %d",
+            raw,
+            _DEFAULT_EPOCH_WIDEN_MAX_TABLE_BYTES,
+        )
+        return _DEFAULT_EPOCH_WIDEN_MAX_TABLE_BYTES
+
+
+def _epoch_alter_sql(table: str, column: str) -> str:
+    """The exact rewrite for one epoch column (exact cast, no value moves)."""
+    return (
+        f"ALTER TABLE {table} ALTER COLUMN {column} "
+        f"TYPE double precision USING {column}::double precision"
+    )
+
 
 def _is_epoch_column(name: str) -> bool:
     return name.endswith(_EPOCH_COLUMN_SUFFIXES) or name in _EPOCH_COLUMN_NAMES
 
 
 def widen_epoch_columns_on(conn: Any, *, table: str | None = None) -> list[str]:
-    """Widen single-precision epoch columns on an open connection.
+    """Widen single-precision epoch columns on an open connection, one table at a time.
+
+    Each table gets its own short transaction with a ``lock_timeout`` and
+    ``statement_timeout`` so that a slow or blocked ALTER does not hold
+    AccessExclusiveLocks on every already-altered table — which was the root
+    cause of the 13-h intermittent 503 window (2026-12-12).
+
+    A size guard (``TUSKER_EPOCH_WIDEN_MAX_TABLE_BYTES``) skips tables whose
+    total on-disk size exceeds the configured limit.  See
+    docs/incidents/2026-12-13-epoch-sweep-startup-wedge.md for the postmortem.
 
     Idempotent: PostgreSQL reports ``data_type`` per column, so only columns
     still declared ``real`` are touched, and each rewrite is an exact
-    ``USING`` cast — no stored value moves, only future writes gain
-    precision. Returns the widened ``table.column`` names. Never raises:
-    this runs on the startup path, and a failed migration must not stop the
-    gateway from serving.
+    ``USING`` cast — no stored value moves, only future writes gain precision.
+    Returns the widened ``table.column`` names. A failed ALTER for one table
+    is logged and skipped — it must not stop the sweep, reach the startup
+    caller, or flip the whole gateway into degraded mode.
     """
     widened: list[str] = []
-    try:
-        if conn.degraded:
-            return []
-        sql = (
-            "SELECT table_name, column_name FROM information_schema.columns "
-            "WHERE table_schema = current_schema() AND data_type = 'real'"
-        )
-        parameters: tuple[Any, ...] = ()
-        if table is not None:
-            sql += " AND table_name = ?"
-            parameters = (table,)
-        rows = conn.execute(sql, parameters).fetchall()
-        for row in rows:
-            row_table, column = str(row[0]), str(row[1])
-            if not _is_epoch_column(column):
-                continue
-            conn.execute(
-                f"ALTER TABLE {row_table} ALTER COLUMN {column} "
-                f"TYPE double precision USING {column}::double precision"
-            )
-            widened.append(f"{row_table}.{column}")
-    except Exception as exc:  # pragma: no cover - startup resilience
-        _LOGGER.warning(
-            "epoch column widening skipped: %s", exc.__class__.__name__
-        )
+    if conn.degraded:
         return widened
+
+    sql = (
+        "SELECT table_name, column_name FROM information_schema.columns "
+        "WHERE table_schema = current_schema() AND data_type = 'real'"
+    )
+    parameters: tuple[Any, ...] = ()
+    if table is not None:
+        sql += " AND table_name = ?"
+        parameters = (table,)
+
+    rows = conn.execute(sql, parameters).fetchall()
+    # The catalog query opens an implicit transaction on psycopg; commit it
+    # so each per-table block below starts from IDLE and its ``transaction()``
+    # issues a real BEGIN instead of a SAVEPOINT nested inside this sweep's
+    # own transaction — a savepoint's RELEASE never drops the ALTER's
+    # AccessExclusiveLock, which is exactly the lock accumulation that wedged
+    # the gateway on 2026-12-12.
+    if getattr(conn, "is_postgres", False):
+        conn.commit()
+
+    for row in rows:
+        row_table, column = str(row[0]), str(row[1])
+        if not _is_epoch_column(column):
+            continue
+
+        try:
+            # Size guard and ALTER must share one transaction per table: a
+            # read between transactions would re-open an implicit transaction
+            # and demote the helper's BEGIN back to a savepoint. The lock the
+            # ALTER takes is therefore released at this block's own commit,
+            # before the next table is even looked at.
+            if _widen_one_column(conn, row_table, column):
+                widened.append(f"{row_table}.{column}")
+        except Exception as exc:  # pragma: no cover - PostgreSQL-only guardrail
+            conn.rollback()
+            _LOGGER.warning(
+                "epoch column widening failed for %s.%s: %s",
+                row_table,
+                column,
+                exc.__class__.__name__,
+            )
+
     if widened:
         _LOGGER.info(
             "widened single-precision epoch columns: %s", ", ".join(widened)
@@ -661,8 +730,72 @@ def widen_epoch_columns_on(conn: Any, *, table: str | None = None) -> list[str]:
     return widened
 
 
+
+def _widen_one_column(conn: Any, table: str, column: str) -> bool:
+    """Widen one column, including its size check, in one real transaction.
+
+    Returns ``True`` when the column was rewritten, ``False`` when the size
+    guard skipped it.
+    """
+    size_sql = (
+        "SELECT pg_total_relation_size(cls.oid) FROM pg_class cls "
+        "JOIN pg_namespace ns ON ns.oid = cls.relnamespace "
+        "WHERE cls.relname = ? AND ns.nspname = current_schema()"
+    )
+    raw = getattr(conn, "_raw", None)  # type: ignore[attr-defined]
+    if raw is None or not hasattr(raw, "transaction"):
+        size_row = conn.execute(size_sql, (table,)).fetchone()
+        max_bytes = epoch_widen_max_table_bytes()
+        if (
+            size_row
+            and size_row[0] is not None
+            and max_bytes > 0
+            and int(size_row[0]) > max_bytes
+        ):
+            _LOGGER.warning(
+                "epoch column %s.%s is %d bytes; skipping "
+                "(TUSKER_EPOCH_WIDEN_MAX_TABLE_BYTES)",
+                table,
+                column,
+                int(size_row[0]),
+            )
+            return False
+        conn.execute(_epoch_alter_sql(table, column))
+        return True
+
+    # The caller has committed the catalog query. This context therefore emits
+    # BEGIN, not SAVEPOINT; its commit releases this table's AccessExclusiveLock
+    # before the next table is inspected.
+    with raw.transaction():
+        raw.execute(f"SET LOCAL lock_timeout = {_EPOCH_WIDEN_LOCK_TIMEOUT_MS}")
+        raw.execute(
+            f"SET LOCAL statement_timeout = {_EPOCH_WIDEN_STATEMENT_TIMEOUT_MS}"
+        )
+        size_row = raw.execute(
+            _replace_qmark_placeholders(size_sql),
+            (table,),
+        ).fetchone()
+        max_bytes = epoch_widen_max_table_bytes()
+        if (
+            size_row
+            and size_row[0] is not None
+            and max_bytes > 0
+            and int(size_row[0]) > max_bytes
+        ):
+            _LOGGER.warning(
+                "epoch column %s.%s is %d bytes; skipping "
+                "(TUSKER_EPOCH_WIDEN_MAX_TABLE_BYTES)",
+                table,
+                column,
+                int(size_row[0]),
+            )
+            return False
+        raw.execute(_epoch_alter_sql(table, column))
+        return True
+
+
 def widen_epoch_columns(db: Database, *, table: str | None = None) -> list[str]:
-    """Open a short transaction and widen every single-precision epoch column."""
+    """Widen every single-precision epoch column, one table per transaction."""
     if not getattr(db, "is_postgres", False):
         return []
     try:

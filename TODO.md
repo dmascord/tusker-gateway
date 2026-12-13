@@ -109,12 +109,33 @@ already-altered table blocked the request path on *all* replicas
 (including the old image). Postmortem:
 `docs/incidents/2026-12-13-epoch-sweep-startup-wedge.md`.
 
-**OPEN — harden the sweep** (the migration itself is complete, so this is
-defence-in-depth for the next startup migration): run it after the server
-binds, commit after each `ALTER` so locks never accumulate, set
-lock/statement timeouts, and skip tables over ~100 MB with a logged
-warning. Regression test must fail against the current single-transaction
-implementation.
+**Harden the sweep (2026-12-13):** implemented in `9387d74`, then corrected
+after review found the hardening ineffective on real PostgreSQL. The
+catalog `SELECT` opens an implicit transaction on psycopg, so the helper's
+`transaction()` created SAVEPOINTs and each ALTER's `AccessExclusiveLock`
+survived every `RELEASE` until the whole sweep ended — verified live
+(`pg_locks` still showed the lock after `RELEASE SAVEPOINT`), i.e. the
+original lock accumulation was unfixed. `SET LOCAL lock_timeout = 15s`
+unquoted is a PostgreSQL syntax error (`trailing junk after numeric
+literal`), so every ALTER failed and the sweep silently widened nothing;
+and one failed ALTER aborted the entire sweep. The correction: commit the
+catalog transaction up front, then run each table's size guard + ALTER in
+one `BEGIN … COMMIT` transaction with numeric millisecond timeouts
+(`SET LOCAL lock_timeout = 15000`), isolate per-table failures with a
+logged warning, and report skipped tables correctly (they no longer appear
+in the widened list). Dead `execute_ddl` helpers from `9387d74` removed
+(no callers). Regression coverage in `tests/test_storage.py` uses a fake
+raw connection modelling psycopg's implicit-transaction/savepoint state
+machine; the sweep tests fail against the unfixed tree (savepoint nesting,
+invalid timeout SQL, abort-on-failure) and pass against the correction
+(18 passed). `tests/test_storage.py` etc. combined touched-surface run:
+212 passed. Not yet committed/pushed/deployed — the follow-up items below
+remain design decisions, not defects:
+- Run the sweep as a post-bind background task rather than on the startup
+  path (still synchronous today; bounded now, but a slow ALTER still delays
+  bind within its 60 s statement timeout).
+- The failed-table warning is the operator signal for manual migration of
+  tables the 60 s statement timeout cannot rewrite.
 
 ## Gateway follow-up audit (2026-11-25) — DONE
 

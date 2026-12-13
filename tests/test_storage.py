@@ -1,8 +1,13 @@
 """Tests for the SQLite/PostgreSQL state target selection."""
 from __future__ import annotations
 
+import logging
+
+from tusker_gateway import storage as storage_module
 from tusker_gateway.storage import (
     StorageUnavailableError,
+    _DEFAULT_EPOCH_WIDEN_MAX_TABLE_BYTES,
+    epoch_widen_max_table_bytes,
     is_postgres_target,
     shared_database,
     shared_state_target,
@@ -204,3 +209,284 @@ def test_widen_epoch_columns_on_accepts_an_open_connection():
 
     assert widened == ["audit_events.created_at"]
     assert conn.statements[0].endswith("AND table_name = ?")
+
+
+# ---------------------------------------------------------------------------
+# Per-table transaction isolation of the epoch sweep
+# ---------------------------------------------------------------------------
+#
+# 9387d74 shipped the hardening with three defects the SQLite-only tests
+# could not see (see docs/incidents/2026-12-13-epoch-sweep-startup-wedge.md):
+#
+# 1. The catalog query opens an implicit transaction on psycopg, so the
+#    helper's ``transaction()`` created SAVEPOINTs and the ALTER's
+#    AccessExclusiveLock survived every RELEASE until the whole sweep ended —
+#    the exact lock accumulation that wedged the gateway.
+# 2. ``SET LOCAL lock_timeout = 15s`` unquoted is a PostgreSQL syntax error,
+#    so every ALTER failed and the sweep silently widened nothing.
+# 3. One failed ALTER aborted the whole sweep, despite the docstring's
+#    "never raises" promise.
+#
+# ``_FakeRaw`` models psycopg's real transaction state machine so these
+# tests fail against each defect.
+
+
+class _FakeLockNotAvailable(Exception):
+    """Stands in for psycopg.errors.LockNotAvailable."""
+
+
+class _FakeRaw:
+    """Mimics psycopg's implicit-transaction + savepoint behavior.
+
+    Exposes ``set_autocommit`` (psycopg 3 connections always do) so the code
+    under test takes its real PostgreSQL branch rather than a test-stub
+    fallback.
+    """
+
+    def set_autocommit(self, value):  # pragma: no cover - interface shim
+        raise AssertionError("the sweep must not switch the pooled connection to autocommit")
+
+    def __init__(self, real_columns):
+        self.statements: list[str] = []
+        self.commits = 0
+        self.rollbacks = 0
+        # psycopg is not in autocommit: any execute starts a transaction.
+        self._in_transaction = False
+        self._savepoints: list[str] = []
+        self.fail_on: set[str] = set()
+        self._real_columns = list(real_columns)
+
+    def execute(self, sql, parameters=()):
+        text = " ".join(str(sql).split())
+        self.statements.append(text)
+        upper = text.upper()
+        lowered = text.lower()
+        if upper.startswith("BEGIN"):
+            self._in_transaction = True
+            return _StubCursor()
+        if upper.startswith("SAVEPOINT"):
+            self._savepoints.append(text)
+            return _StubCursor()
+        if upper.startswith("RELEASE"):
+            self._savepoints.pop()
+            return _StubCursor()
+        if upper.startswith("ROLLBACK TO"):
+            self._savepoints.pop()
+            self._in_transaction = True  # aborted transaction stays open
+            return _StubCursor()
+        if "information_schema" in lowered:
+            # Any read on a non-autocommit psycopg connection opens a
+            # transaction; the sweep must commit it before altering.
+            self._in_transaction = True
+            return _StubCursor(self._real_columns)
+        if "pg_total_relation_size" in lowered:
+            table = str(parameters[0]) if parameters else ""
+            if table == "turn_captures":
+                return _StubCursor([(200 * 1024 * 1024,)])
+            return _StubCursor([(1024,)])
+        if upper.startswith("SET LOCAL"):
+            return _StubCursor()
+        if upper.startswith("ALTER TABLE"):
+            target = text.split()[2]
+            if target in self.fail_on:
+                raise _FakeLockNotAvailable("lock timeout exceeded (fake)")
+            self._in_transaction = True
+            return _StubCursor()
+        self._in_transaction = True
+        return _StubCursor()
+
+    # psycopg semantics the sweep depends on: entering transaction() while a
+    # transaction is already open creates a SAVEPOINT instead of BEGIN.
+    def transaction(self):
+        return _FakeTransaction(self)
+
+    def commit(self):
+        self.commits += 1
+        self.statements.append("COMMIT")
+        self._in_transaction = False
+        self._savepoints.clear()
+
+    def rollback(self):
+        self.rollbacks += 1
+        self.statements.append("ROLLBACK")
+        self._in_transaction = False
+        self._savepoints.clear()
+
+
+class _FakeTransaction:
+    """A psycopg ``transaction()`` block over ``_FakeRaw``.
+
+    Mirrors psycopg 3 exactly: an open transaction means a SAVEPOINT whose
+    exit RELEASEs it and leaves the enclosing transaction (and every lock it
+    holds) alive; only a block entered from the idle state issues BEGIN and
+    commits on success.
+    """
+
+    def __init__(self, raw):
+        self._raw = raw
+        self._savepoint = None
+
+    def __enter__(self):
+        if self._raw._in_transaction:
+            self._savepoint = f"sp_{len(self._raw._savepoints) + 1}"
+            self._raw.execute(f"SAVEPOINT {self._savepoint}")
+        else:
+            self._raw.execute("BEGIN")
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._savepoint is not None:
+            if exc_type is not None:
+                self._raw.execute(f"ROLLBACK TO {self._savepoint}")
+                self._raw.execute(f"RELEASE {self._savepoint}")
+            else:
+                self._raw.execute(f"RELEASE {self._savepoint}")
+            return False
+        if exc_type is not None:
+            self._raw.rollback()
+        else:
+            self._raw.commit()
+        return False
+
+
+class _FakeConnWrapper:
+    """A DatabaseConnection-shaped wrapper exposing ``_raw``."""
+
+    is_postgres = True
+    degraded = False
+
+    def __init__(self, raw):
+        self._raw = raw
+
+    def execute(self, sql, parameters=()):
+        return self._raw.execute(sql, parameters)
+
+    def commit(self):
+        self._raw.commit()
+
+    def rollback(self):
+        self._raw.rollback()
+
+
+def _statements(raw):
+    return [" ".join(s.split()).upper() for s in raw.statements]
+
+
+def _assert_widens_via_real_transactions(raw):
+    """Each ALTER must run inside its own committed transaction.
+
+    A table whose ALTER is wrapped in a SAVEPOINT keeps its
+    AccessExclusiveLock until the enclosing transaction ends, so the sweep
+    must emit BEGIN and never SAVEPOINT (the defect that made 9387d74 a no-op
+    hardening), and must COMMIT before touching the next table.
+    """
+    statements = _statements(raw)
+    alters = [i for i, s in enumerate(statements) if s.startswith("ALTER TABLE")]
+    assert alters, "no ALTER TABLE executed"
+    assert not any(s.startswith("SAVEPOINT") for s in statements), (
+        "sweep nested ALTERs in SAVEPOINTs: locks accumulate until the "
+        "outer commit instead of being released per table"
+    )
+    begins = [i for i, s in enumerate(statements) if s == "BEGIN"]
+    assert len(begins) == len(alters), (
+        f"one BEGIN per ALTER expected: {len(begins)} BEGIN vs "
+        f"{len(alters)} ALTER — locks would accumulate across tables"
+    )
+    for index, alter_index in enumerate(alters):
+        bound = alters[index + 1] if index + 1 < len(alters) else len(statements)
+        following = statements[alter_index + 1:bound]
+        assert any(s in ("COMMIT", "ROLLBACK") for s in following), (
+            f"ALTER at {alter_index} left its transaction open across tables: "
+            + " | ".join(following)
+        )
+
+
+def test_sweep_commits_each_alter_in_its_own_transaction():
+    raw = _FakeRaw([
+        ("cooldowns", "until_epoch"),
+        ("buckets", "last_refill_at"),
+    ])
+    conn = _FakeConnWrapper(raw)
+
+    widened = widen_epoch_columns_on(conn)
+
+    assert widened == ["cooldowns.until_epoch", "buckets.last_refill_at"]
+    _assert_widens_via_real_transactions(raw)
+    assert raw.rollbacks == 0
+
+
+def test_sweep_timeouts_use_valid_sql_and_precede_each_alter():
+    raw = _FakeRaw([("audit_events", "created_at")])
+    conn = _FakeConnWrapper(raw)
+
+    widened = widen_epoch_columns_on(conn)
+
+    assert widened == ["audit_events.created_at"]
+    statements = _statements(raw)
+    alter_indexes = [i for i, s in enumerate(statements) if s.startswith("ALTER TABLE")]
+    for idx in alter_indexes:
+        window = statements[max(0, idx - 3):idx]
+        assert any("SET LOCAL LOCK_TIMEOUT" in s for s in window), (
+            f"no lock_timeout before ALTER at {idx}"
+        )
+        assert any("SET LOCAL STATEMENT_TIMEOUT" in s for s in window), (
+            f"no statement_timeout before ALTER at {idx}"
+        )
+        lock = next(s for s in window if "LOCK_TIMEOUT" in s)
+        statement = next(s for s in window if "STATEMENT_TIMEOUT" in s)
+        # PostgreSQL rejects unquoted unit strings ("trailing junk after
+        # numeric literal"); only bare integers or quoted strings are valid.
+        assert lock.split("=")[1].strip().isdigit()
+        assert statement.split("=")[1].strip().isdigit()
+
+
+def test_sweep_isolates_a_failed_table_and_continues():
+    raw = _FakeRaw([
+        ("a_table", "created_at"),
+        ("b_table", "until_epoch"),
+        ("c_table", "expires_at"),
+    ])
+    raw.fail_on = {"a_table"}
+    conn = _FakeConnWrapper(raw)
+
+    widened = widen_epoch_columns_on(conn)
+
+    assert widened == ["b_table.until_epoch", "c_table.expires_at"]
+    _assert_widens_via_real_transactions(raw)
+    assert raw.rollbacks >= 1
+
+
+def test_sweep_skips_oversized_tables_with_a_warning(monkeypatch, caplog):
+    raw = _FakeRaw([
+        ("turn_captures", "created_at"),
+        ("cooldowns", "until_epoch"),
+    ])
+    conn = _FakeConnWrapper(raw)
+    monkeypatch.setattr(storage_module, "epoch_widen_max_table_bytes", lambda: 100 * 1024 * 1024)
+
+    with caplog.at_level(logging.WARNING, logger="tusker_gateway.storage"):
+        widened = widen_epoch_columns_on(conn)
+
+    assert widened == ["cooldowns.until_epoch"]
+    alters = [s for s in _statements(raw) if s.startswith("ALTER TABLE")]
+    assert not any("turn_captures" in s for s in alters), "oversized table was rewritten"
+    assert any("turn_captures" in record.message for record in caplog.records)
+
+
+def test_sweep_size_guard_disabled_widens_large_tables(monkeypatch):
+    raw = _FakeRaw([("turn_captures", "created_at")])
+    conn = _FakeConnWrapper(raw)
+    monkeypatch.setattr(storage_module, "epoch_widen_max_table_bytes", lambda: 0)
+
+    widened = widen_epoch_columns_on(conn)
+
+    assert widened == ["turn_captures.created_at"]
+    _assert_widens_via_real_transactions(raw)
+
+
+def test_size_guard_override_env_is_parsed(monkeypatch):
+    monkeypatch.setenv("TUSKER_EPOCH_WIDEN_MAX_TABLE_BYTES", "52428800")
+    assert epoch_widen_max_table_bytes() == 52428800
+
+    monkeypatch.setenv("TUSKER_EPOCH_WIDEN_MAX_TABLE_BYTES", "not-a-number")
+    assert epoch_widen_max_table_bytes() == _DEFAULT_EPOCH_WIDEN_MAX_TABLE_BYTES

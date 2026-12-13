@@ -70,11 +70,22 @@ the Postgres fixtures have no large tables.
 
 ## Follow-ups
 
-- [ ] **Harden the sweep** (separate PR): run it *after* the server binds
-  (background task), commit after **each** `ALTER` so locks never
-  accumulate, set a `lock_timeout`/`statement_timeout`, and skip tables
-  above a size threshold (e.g. >100 MB) with a logged warning for manual
-  migration. Regression test: assert per-ALTER commit + size guard.
+- [x] **Harden the sweep** (first attempt `9387d74`, corrected 2026-12-13
+  before PR — see the correction notes in `TODO.md`): per-table
+  `BEGIN … COMMIT` with numeric `lock_timeout`/`statement_timeout`
+  (`SET LOCAL lock_timeout = 15000`; the first attempt's unquoted
+  `"15s"` string was a syntax error that made every ALTER fail and the
+  sweep silently widen nothing), the catalog transaction committed up
+  front so each table's block is a real transaction rather than a
+  SAVEPOINT (a savepoint's `RELEASE` never drops the `AccessExclusiveLock`
+  — verified live before the correction), a 100 MiB size guard inside the
+  same per-table transaction, and per-table failure isolation with a
+  logged warning. Regression tests in `tests/test_storage.py` run a fake
+  psycopg connection that models implicit transactions and savepoints;
+  they fail against the `9387d74` tree and pass against the correction.
+- [ ] Run it *after* the server binds (background task) — still on the
+  startup path; each ALTER is now bounded by the 60 s statement timeout,
+  but a slow table still delays bind within that budget.
 - [ ] Consider whether `turn_captures` epoch columns needed widening at
   all (capture TTLs tolerate ±64 s); a size-based exclusion is the
   principled boundary.
