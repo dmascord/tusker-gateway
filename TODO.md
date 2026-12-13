@@ -270,13 +270,24 @@ required — the first rank of a pool has no cache entry to reuse):
 | warm median select | 6.81–6.97 ms | 0.89–1.03 ms |
 | warm store queries | 48 | **10** |
 
-The 10 remaining queries are **not** extra quality reads: each pool ranks a
-different candidate set, so `premium`, `privacy` and `swarm` each need their
-own first read — one quality-bulk plus one failure-bulk query — and three
-capability-evidence lookups remain. The `code` pool, whose cold select filled
-the cache, then ran its whole 8-attempt failover chain with **0** store
-queries. The deployed code re-read the store on every attempt of every pool
-(48 queries for the same 25 selects).
+The 10 remaining queries are **not** extra quality reads. Each pool ranks a
+different candidate set, so each pool needs its own first read, and the
+measured per-pool counts are:
+
+| pool | selects | store queries | of which ranking reads |
+|---|---|---|---|
+| `code` | 8 | **0** | 0 |
+| `premium` | 8 | 3 | 2 (one quality-bulk + one failure-bulk) |
+| `privacy` | 7 | 4 | 2 (one quality-bulk + one failure-bulk) |
+| `swarm` | 2 | 3 | 2 (one quality-bulk + one failure-bulk) |
+
+So 6 of the 10 are the three remaining pools' first ranking read (two bulk
+queries each: quality rows and recent-failure counts) and 4 are
+capability-evidence lookups, which the rank cache does not cover. The
+`code` pool — whose cold select filled the cache — then ran its whole
+8-attempt failover chain with **0** store queries. The deployed code re-read
+the store on every attempt of every pool (48 queries for the same 25
+selects).
 
 **Context-window resolution was the other half of the cost** (36% of
 selection time in the profile: 2,320 `declared_context_window` calls and
