@@ -70,8 +70,8 @@ the Postgres fixtures have no large tables.
 
 ## Follow-ups
 
-- [x] **Harden the sweep** (first attempt `9387d74`, corrected 2026-12-13
-  before PR — see the correction notes in `TODO.md`): per-table
+- [x] **Harden the sweep — SHIPPED 2026-12-14** (PR #120, commit `2bcd641`,
+  merged as `74d2d75`, image `sha256:b4b048ec…`): per-table
   `BEGIN … COMMIT` with numeric `lock_timeout`/`statement_timeout`
   (`SET LOCAL lock_timeout = 15000`; the first attempt's unquoted
   `"15s"` string was a syntax error that made every ALTER fail and the
@@ -83,6 +83,8 @@ the Postgres fixtures have no large tables.
   logged warning. Regression tests in `tests/test_storage.py` run a fake
   psycopg connection that models implicit transactions and savepoints;
   they fail against the `9387d74` tree and pass against the correction.
+  Live check in the running pod on a throwaway schema: `real` →
+  `double precision` with 0 `AccessExclusiveLock`s left behind.
 - [ ] Run it *after* the server binds (background task) — still on the
   startup path; each ALTER is now bounded by the 60 s statement timeout,
   but a slow table still delays bind within that budget.
