@@ -201,9 +201,14 @@ What changed in `tusker_gateway/circuit_breaker.py`:
   `half_open_epoch`; `check()` returns it in `BreakerDecision`, and the
   endpoint passes it back to `record_success` / `record_failure`, which
   ignore a completion whose epoch no longer matches.
-- `release_probe()` is now a conditional update (`state = HALF_OPEN AND
-  half_open_probe_inflight = 1`), so a released lease cannot clear a newer
-  probe's flag.
+- `half_open_probe_inflight` is a **count**, not a boolean: each reservation
+  increments it; each success or cancellation decrements it. Startup recovery
+  reopens any HALF_OPEN row with a positive count. This matters when multiple
+  probes are admitted: after one succeeds, another may still be in flight and
+  must remain recoverable after a restart.
+- `release_probe()` is now a conditional decrement (`state = HALF_OPEN AND
+  half_open_probe_inflight > 0`), so a released lease cannot clear more than
+  its own count.
 
 New columns (`half_open_successes`, `half_open_failures`, `half_open_epoch`)
 are added by idempotent migrations on startup, so an existing state store is

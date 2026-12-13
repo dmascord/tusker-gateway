@@ -28,7 +28,8 @@ Half-open semantics:
 Storage:
     SQLite at the configured path. State per (provider, model) is small:
     `state`, `consecutive_failures`, `window_failures`, `window_total`,
-    `window_started_at`, `opened_at`, `half_open_probe_inflight`, `half_open_probes`.
+    `window_started_at`, `opened_at`, `half_open_probe_inflight` (the count
+    of currently leased half-open probes), `half_open_probes`.
     Failure events are NOT persisted (we only keep the rolling counter)
     because the breaker is a coarse-grained mechanism; precise per-call
     failure history belongs in `quality.py`.
@@ -233,7 +234,7 @@ class CircuitBreaker:
                 "UPDATE breakers SET state = ?, half_open_probe_inflight = 0, "
                 "half_open_probes = 0, half_open_successes = 0, "
                 "half_open_failures = 0, opened_at = ? "
-                "WHERE state = ? AND half_open_probe_inflight = 1",
+                "WHERE state = ? AND half_open_probe_inflight > 0",
                 (BreakerState.OPEN.value, time.time(), BreakerState.HALF_OPEN.value),
             )
             conn.commit()
@@ -363,7 +364,7 @@ class CircuitBreaker:
             # ends up shared by all reservations of this generation.
             sets = (
                 "state = ?, half_open_probes = half_open_probes + 1, "
-                "half_open_probe_inflight = 1, "
+                "half_open_probe_inflight = half_open_probe_inflight + 1, "
                 "half_open_epoch = half_open_epoch + "
                 "CASE WHEN state = ? THEN 1 ELSE 0 END"
             )
@@ -390,7 +391,10 @@ class CircuitBreaker:
                 BreakerState.HALF_OPEN.value,
                 max_probes,
             )
-            sets = "half_open_probes = half_open_probes + 1, half_open_probe_inflight = 1"
+            sets = (
+                "half_open_probes = half_open_probes + 1, "
+                "half_open_probe_inflight = half_open_probe_inflight + 1"
+            )
             with self._db.connection() as conn:
                 cursor = conn.execute(
                     f"UPDATE breakers SET {sets} WHERE {where} "
@@ -461,7 +465,9 @@ class CircuitBreaker:
                         conn,
                         provider,
                         model,
-                        half_open_probe_inflight=0,
+                        half_open_probe_inflight=max(
+                            0, int(row["half_open_probe_inflight"] or 0) - 1
+                        ),
                         half_open_successes=successes,
                     )
                 return
@@ -602,9 +608,11 @@ class CircuitBreaker:
         assert self._db is not None
         with self._db.connection() as conn:
             conn.execute(
-                "UPDATE breakers SET half_open_probe_inflight = 0 "
+                "UPDATE breakers SET half_open_probe_inflight = "
+                "CASE WHEN half_open_probe_inflight > 0 "
+                "THEN half_open_probe_inflight - 1 ELSE 0 END "
                 "WHERE provider = ? AND model = ? AND state = ? "
-                "AND half_open_probe_inflight = 1",
+                "AND half_open_probe_inflight > 0",
                 (provider, model, BreakerState.HALF_OPEN.value),
             )
 
