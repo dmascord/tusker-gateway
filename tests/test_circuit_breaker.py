@@ -27,6 +27,115 @@ def _cfg(path: str, **policy_kwargs) -> BreakerConfig:
     )
 
 
+def test_first_failure_persists_row_and_cooldown(tmp_breaker_path):
+    """The locked-row helper seeds the row before the first counter update."""
+    cb = CircuitBreaker(_cfg(tmp_breaker_path, consecutive_failures=3))
+
+    assert cb._read("p", "m") is None
+    cb.record_failure("p", "m", cooldown_secs=3600.0)
+
+    row = cb._read("p", "m")
+    assert row is not None
+    assert row["consecutive_failures"] == 1
+    assert row["window_failures"] == 1
+    assert row["window_total"] == 1
+    assert row["cooldown_secs"] == 3600.0
+
+
+def test_concurrent_failures_do_not_lose_increments(tmp_breaker_path):
+    """Two concurrent failures must both be counted.
+
+    record_failure() is a read-modify-write; if the read and the write do
+    not share one transaction, two threads can read the same counter and
+    the second increment is lost, so a breaker with a threshold of 3 can
+    stay closed after three failures.
+    """
+    import threading
+
+    cb = CircuitBreaker(_cfg(tmp_breaker_path, consecutive_failures=5))
+    threads = [
+        threading.Thread(target=cb.record_failure, args=("p", "m"))
+        for _ in range(5)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    row = cb._read("p", "m")
+    assert row is not None
+    assert int(row["consecutive_failures"]) == 5, (
+        f"lost increments: consecutive_failures={row['consecutive_failures']}"
+    )
+    decision = cb.check("p", "m")
+    assert not decision.allowed
+    assert decision.state == BreakerState.OPEN
+    assert cb.stats_snapshot()["trips"] == 1
+
+
+def test_probe_success_cannot_close_reopened_breaker(tmp_breaker_path):
+    """A late probe success must not close a breaker another probe reopened.
+
+    With half_open_max_probes=2, probe A and probe B are both admitted. B
+    fails and reopens the breaker; A's success completes afterwards. That
+    late success must leave the breaker OPEN.
+    """
+    cb = CircuitBreaker(_cfg(
+        tmp_breaker_path,
+        consecutive_failures=1,
+        cooldown_secs=0.02,
+        half_open_max_probes=2,
+    ))
+    cb.record_failure("p", "m")
+    time.sleep(0.05)
+
+    first = cb.check("p", "m")
+    assert first.allowed and first.state == BreakerState.HALF_OPEN
+    second = cb.check("p", "m")
+    assert second.allowed and second.state == BreakerState.HALF_OPEN
+    assert first.half_open_epoch == second.half_open_epoch
+
+    # Probe B fails first, reopening the breaker; probe A's success completes
+    # afterwards and must not close the route again.
+    cb.record_failure(
+        "p", "m", probe=True, half_open_epoch=second.half_open_epoch
+    )
+    cb.record_success(
+        "p", "m", probe=True, half_open_epoch=first.half_open_epoch
+    )
+    decision = cb.check("p", "m")
+    assert not decision.allowed
+    assert decision.state == BreakerState.OPEN
+
+
+def test_multi_probe_breaker_closes_only_after_all_succeed(tmp_breaker_path):
+    """With half_open_max_probes=N, the breaker closes only after N successes.
+
+    The earlier first-success-closes behavior contradicted the documented
+    "if all admitted probes succeed, full traffic resumes".
+    """
+    cb = CircuitBreaker(_cfg(
+        tmp_breaker_path,
+        consecutive_failures=1,
+        cooldown_secs=0.02,
+        half_open_max_probes=2,
+    ))
+    cb.record_failure("p", "m")
+    time.sleep(0.05)
+    assert cb.check("p", "m").allowed
+    assert cb.check("p", "m").allowed  # both probes admitted
+
+    cb.record_success("p", "m")
+    row = cb._read("p", "m")
+    assert row["state"] == BreakerState.HALF_OPEN.value, (
+        "breaker closed before every admitted probe succeeded"
+    )
+
+    cb.record_success("p", "m")
+    row = cb._read("p", "m")
+    assert row["state"] == BreakerState.CLOSED.value
+    assert cb.check("p", "m").allowed
+
+
 def test_disabled_breaker_allows_everything(tmp_breaker_path):
     cb = CircuitBreaker(BreakerConfig(enabled=False, path=tmp_breaker_path))
     for _ in range(100):

@@ -18,11 +18,12 @@ Trigger policy (configurable per provider):
       window (default 0.5 over last 20 calls)
 
 Half-open semantics:
-    A configurable number of in-flight probes (default 1) are allowed while
+    A configurable number of probes (default 1) may be in flight while
     half-open. The probe gate is atomic: concurrent check() calls increment a
     per-route counter; when the counter reaches the limit, subsequent requests
-    are short-circuited. If all admitted probes succeed, full traffic resumes;
-    if any fails, the breaker reopens for another cooldown period.
+    are short-circuited. The breaker closes only after EVERY admitted probe
+    succeeds — recorded atomically on the row — and reopens for another
+    cooldown on the first failure.
 
 Storage:
     SQLite at the configured path. State per (provider, model) is small:
@@ -36,10 +37,11 @@ from __future__ import annotations
 
 import os
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 import logging
 
@@ -115,6 +117,11 @@ class BreakerDecision:
     allowed: bool
     state: BreakerState
     reason: str | None = None
+    # The half-open generation that admitted this request. It is set only
+    # for an admitted probe, and must be passed back to record_success /
+    # record_failure so a completion from a superseded generation cannot
+    # close or reopen the breaker.
+    half_open_epoch: int | None = None
 
 
 class CircuitBreaker:
@@ -152,6 +159,9 @@ class CircuitBreaker:
                     cooldown_secs REAL,
                     half_open_probe_inflight INTEGER NOT NULL DEFAULT 0,
                     half_open_probes INTEGER NOT NULL DEFAULT 0,
+                    half_open_successes INTEGER NOT NULL DEFAULT 0,
+                    half_open_failures INTEGER NOT NULL DEFAULT 0,
+                    half_open_epoch INTEGER NOT NULL DEFAULT 0,
                     PRIMARY KEY (provider, model)
                 )
                 """
@@ -182,6 +192,28 @@ class CircuitBreaker:
                     + ("IF NOT EXISTS " if self._db.is_postgres else "")
                     + "half_open_probes INTEGER NOT NULL DEFAULT 0"
                 )
+            if "half_open_successes" not in cols:
+                conn.execute(
+                    "ALTER TABLE breakers ADD COLUMN "
+                    + ("IF NOT EXISTS " if self._db.is_postgres else "")
+                    + "half_open_successes INTEGER NOT NULL DEFAULT 0"
+                )
+            if "half_open_failures" not in cols:
+                conn.execute(
+                    "ALTER TABLE breakers ADD COLUMN "
+                    + ("IF NOT EXISTS " if self._db.is_postgres else "")
+                    + "half_open_failures INTEGER NOT NULL DEFAULT 0"
+                )
+            # Migration: half_open_epoch identifies the half-open generation
+            # that admitted the in-flight probes. A probe completion carries
+            # the epoch it was admitted under, so a late completion from a
+            # superseded generation cannot close or reopen the breaker.
+            if "half_open_epoch" not in cols:
+                conn.execute(
+                    "ALTER TABLE breakers ADD COLUMN "
+                    + ("IF NOT EXISTS " if self._db.is_postgres else "")
+                    + "half_open_epoch INTEGER NOT NULL DEFAULT 0"
+                )
             # Migration: add payload_ceiling_bytes for learned per-route
             # request-body limits. A successful dispatch of N bytes raises
             # the ceiling to N; an upstream 413 at N lowers it below N.
@@ -199,7 +231,8 @@ class CircuitBreaker:
             # and restart their normal cooldown.
             conn.execute(
                 "UPDATE breakers SET state = ?, half_open_probe_inflight = 0, "
-                "half_open_probes = 0, opened_at = ? "
+                "half_open_probes = 0, half_open_successes = 0, "
+                "half_open_failures = 0, opened_at = ? "
                 "WHERE state = ? AND half_open_probe_inflight = 1",
                 (BreakerState.OPEN.value, time.time(), BreakerState.HALF_OPEN.value),
             )
@@ -247,7 +280,10 @@ class CircuitBreaker:
             cooldown_expired = opened_at is None or (now - opened_at) >= cooldown
             if allow_open_probe or cooldown_expired:
                 # Transition to HALF_OPEN and atomically reserve a probe slot.
-                if self._reserve_probe(provider, model, max_probes, from_open=True):
+                probe_epoch = self._reserve_probe(
+                    provider, model, max_probes, from_open=True
+                )
+                if probe_epoch is not None:
                     self.stats.half_open_probes += 1
                     reason = "forced_probe" if not cooldown_expired else "half_open_probe"
                     logger.info(
@@ -260,6 +296,7 @@ class CircuitBreaker:
                         allowed=True,
                         state=BreakerState.HALF_OPEN,
                         reason=reason,
+                        half_open_epoch=probe_epoch,
                     )
                 self.stats.short_circuits += 1
                 return BreakerDecision(
@@ -277,12 +314,14 @@ class CircuitBreaker:
             )
 
         # HALF_OPEN: atomically reserve another slot when available.
-        if self._reserve_probe(provider, model, max_probes):
+        probe_epoch = self._reserve_probe(provider, model, max_probes)
+        if probe_epoch is not None:
             self.stats.half_open_probes += 1
             return BreakerDecision(
                 allowed=True,
                 state=BreakerState.HALF_OPEN,
                 reason="half_open_probe",
+                half_open_epoch=probe_epoch,
             )
         self.stats.short_circuits += 1
         return BreakerDecision(
@@ -293,8 +332,13 @@ class CircuitBreaker:
 
     def _reserve_probe(
         self, provider: str, model: str, max_probes: int, *, from_open: bool = False
-    ) -> bool:
-        """Atomically reserve a half-open probe slot for one route."""
+    ) -> int | None:
+        """Atomically reserve a half-open probe slot; return its epoch.
+
+        ``None`` means the route was not in a reservable state. The epoch
+        identifies the half-open generation the probe belongs to, so a
+        completion can be matched to the generation that admitted it.
+        """
         assert self._db is not None
         if from_open:
             # Transition from OPEN to HALF_OPEN. Match rows already in either
@@ -311,19 +355,31 @@ class CircuitBreaker:
                 BreakerState.HALF_OPEN.value,
                 max_probes,
             )
-            # Rows in OPEN/ HALF_OPEN always enter with half_open_probes=0
+            # Rows in OPEN/HALF_OPEN always enter with half_open_probes=0
             # (every reopen path resets it), so a pure increment reserves
-            # the slot without clobbering a concurrent reservation.
-            sets = "state = ?, half_open_probes = half_open_probes + 1, half_open_probe_inflight = 1"
+            # the slot without clobbering a concurrent reservation. The
+            # epoch is bumped per open->half-open transition; a concurrent
+            # transition competes on the same WHERE clause and the epoch
+            # ends up shared by all reservations of this generation.
+            sets = (
+                "state = ?, half_open_probes = half_open_probes + 1, "
+                "half_open_probe_inflight = 1, "
+                "half_open_epoch = half_open_epoch + "
+                "CASE WHEN state = ? THEN 1 ELSE 0 END"
+            )
             with self._db.connection() as conn:
                 cursor = conn.execute(
-                    f"UPDATE breakers SET {sets} WHERE {where}",
-                    (BreakerState.HALF_OPEN.value, *params),
+                    f"UPDATE breakers SET {sets} WHERE {where} "
+                    "RETURNING half_open_epoch",
+                    (BreakerState.HALF_OPEN.value, BreakerState.OPEN.value, *params),
                 )
-                conn.commit()
-                return cursor.rowcount == 1
+                row = cursor.fetchone()
+                if row is None:
+                    return None
+                return int(row[0])
         else:
-            # Already in HALF_OPEN: atomically increment probe count if under limit.
+            # Already in HALF_OPEN: atomically increment probe count if under
+            # limit, and read back the generation's epoch.
             where = (
                 "provider = ? AND model = ? AND state = ? "
                 "AND half_open_probes < ?"
@@ -337,127 +393,202 @@ class CircuitBreaker:
             sets = "half_open_probes = half_open_probes + 1, half_open_probe_inflight = 1"
             with self._db.connection() as conn:
                 cursor = conn.execute(
-                    f"UPDATE breakers SET {sets} WHERE {where}",
+                    f"UPDATE breakers SET {sets} WHERE {where} "
+                    "RETURNING half_open_epoch",
                     params,
                 )
-                conn.commit()
-                return cursor.rowcount == 1
+                row = cursor.fetchone()
+                if row is None:
+                    return None
+                return int(row[0])
 
-    def record_success(self, provider: str, model: str) -> None:
-        if not self._config.enabled:
-            return
-        row = self._read(provider, model)
-        if row is None:
-            # No state yet — nothing to do.
-            return
-        state = BreakerState(row["state"])
-        policy = self._policy_for(provider)
-        if state == BreakerState.HALF_OPEN:
-            self.stats.half_open_successes += 1
-            logger.info('breaker %s/%s -> CLOSED (probe succeeded)', provider, model)
-            # Probe succeeded — back to CLOSED.
-            self._update(
-                provider, model,
-                state=BreakerState.CLOSED.value,
-                consecutive_failures=0,
-                window_failures=0,
-                window_total=0,
-                window_started_at=time.time(),
-                opened_at=None,
-                cooldown_secs=None,
-                half_open_probe_inflight=0,
-                half_open_probes=0,
-            )
-            return
-        # CLOSED: roll the window.
-        new_window = self._roll_window(row, success=True, policy=policy)
-        self._update(
-            provider, model,
-            state=BreakerState.CLOSED.value,
-            consecutive_failures=0,
-            window_failures=new_window["window_failures"],
-            window_total=new_window["window_total"],
-            window_started_at=new_window["window_started_at"],
-            cooldown_secs=None,
-        )
-
-    def record_failure(
-        self, provider: str, model: str, *, cooldown_secs: float | None = None
+    def record_success(
+        self,
+        provider: str,
+        model: str,
+        *,
+        probe: bool = False,
+        half_open_epoch: int | None = None,
     ) -> None:
         if not self._config.enabled:
             return
-        row = self._read(provider, model)
         policy = self._policy_for(provider)
 
-        # Determine counters BEFORE writing.
-        if row is None:
-            # First-ever failure — open a fresh state row with counters at 1.
-            consecutive = 1
-            new_window = {"window_total": 1, "window_failures": 1, "window_started_at": time.time()}
-            state = BreakerState.CLOSED
-        else:
+        with self._locked_row(provider, model) as (conn, row, _created):
+            if row is None:
+                # Nothing to do — no state was ever recorded.
+                return
             state = BreakerState(row["state"])
+            if probe and state != BreakerState.HALF_OPEN:
+                # A probe completion is only allowed to modify the HALF_OPEN
+                # generation that admitted it. If another probe failed and
+                # reopened the breaker, ignore later successes/failures from
+                # that old generation. Ordinary successes still record while
+                # the breaker is OPEN, preserving the original semantics.
+                return
+            if probe and not self._epoch_matches(row, half_open_epoch):
+                # Stale probe completion from an older half-open generation.
+                return
             if state == BreakerState.HALF_OPEN:
-                # Probe failed — re-open.
-                self.stats.half_open_failures += 1
-                self._update(
-                    provider, model,
+                # One admitted probe succeeded. Count it on the row, and
+                # close only when every admitted probe has succeeded: with
+                # half_open_max_probes=N the Nth success closes the breaker,
+                # the (N-1) earlier successes leave it half-open so the
+                # remaining probes are still accounted for.
+                successes = int(row["half_open_successes"] or 0) + 1
+                total_admitted = int(row["half_open_probes"] or 0)
+                self.stats.half_open_successes += 1
+                if successes >= total_admitted:
+                    logger.info('breaker %s/%s -> CLOSED (probe succeeded)', provider, model)
+                    self._write_on(
+                        conn,
+                        provider,
+                        model,
+                        state=BreakerState.CLOSED.value,
+                        consecutive_failures=0,
+                        window_failures=0,
+                        window_total=0,
+                        window_started_at=time.time(),
+                        opened_at=None,
+                        cooldown_secs=None,
+                        half_open_probe_inflight=0,
+                        half_open_probes=0,
+                        half_open_successes=0,
+                        half_open_failures=0,
+                    )
+                else:
+                    self._write_on(
+                        conn,
+                        provider,
+                        model,
+                        half_open_probe_inflight=0,
+                        half_open_successes=successes,
+                    )
+                return
+            # CLOSED: roll the window.
+            new_window = self._roll_window(row, success=True, policy=policy)
+            self._write_on(
+                conn,
+                provider,
+                model,
+                state=BreakerState.CLOSED.value,
+                consecutive_failures=0,
+                window_failures=new_window["window_failures"],
+                window_total=new_window["window_total"],
+                window_started_at=new_window["window_started_at"],
+                cooldown_secs=None,
+            )
+
+    def record_failure(
+        self,
+        provider: str,
+        model: str,
+        *,
+        cooldown_secs: float | None = None,
+        probe: bool = False,
+        half_open_epoch: int | None = None,
+    ) -> None:
+        if not self._config.enabled:
+            return
+        policy = self._policy_for(provider)
+
+        # The counters are read-modify-write, so the read and the write
+        # happen in ONE transaction while holding the row's write lock.
+        # Otherwise two concurrent failures read the same value and the
+        # second increment is lost, so a breaker with a threshold of 3
+        # can stay closed after three failures.
+        with self._locked_row(provider, model) as (conn, row, created):
+            if created or row is None:
+                # First-ever failure — _locked_row has inserted a default
+                # CLOSED row; initialize its counters from this first event.
+                consecutive = 1
+                new_window = {
+                    "window_total": 1,
+                    "window_failures": 1,
+                    "window_started_at": time.time(),
+                }
+            else:
+                state = BreakerState(row["state"])
+                if probe and state != BreakerState.HALF_OPEN:
+                    # A probe completion is only allowed to modify the
+                    # HALF_OPEN generation that admitted it; if another
+                    # probe already reopened the route, this late completion
+                    # must not restart the cooldown. Ordinary failures keep
+                    # incrementing the counters in every state, so the
+                    # escalating-cooldown reader still sees the real count.
+                    return
+                if probe and not self._epoch_matches(row, half_open_epoch):
+                    # Stale probe completion from an older half-open
+                    # generation.
+                    return
+                if state == BreakerState.HALF_OPEN:
+                    # Probe failed — re-open, and count the failure so the
+                    # probe accounting survives the state change.
+                    self.stats.half_open_failures += 1
+                    self._write_on(
+                        conn,
+                        provider,
+                        model,
+                        state=BreakerState.OPEN.value,
+                        opened_at=time.time(),
+                        half_open_probe_inflight=0,
+                        half_open_probes=0,
+                        half_open_successes=0,
+                        half_open_failures=int(row["half_open_failures"] or 0) + 1,
+                        **({"cooldown_secs": cooldown_secs} if cooldown_secs else {}),
+                    )
+                    return
+                # CLOSED: bump counters, check trip conditions.
+                consecutive = int(row["consecutive_failures"] or 0) + 1
+                new_window = self._roll_window(row, success=False, policy=policy)
+
+            should_trip = (
+                consecutive >= policy.consecutive_failures
+                or (
+                    new_window["window_total"] >= policy.window_size
+                    and (new_window["window_failures"] / new_window["window_total"]) >= policy.failure_ratio
+                )
+            )
+
+            if should_trip:
+                self.stats.trips += 1
+                logger.warning('breaker %s/%s TRIPPED (consecutive=%d)', provider, model, consecutive)
+
+            if should_trip:
+                self._write_on(
+                    conn,
+                    provider,
+                    model,
                     state=BreakerState.OPEN.value,
+                    consecutive_failures=consecutive,
+                    window_failures=new_window["window_failures"],
+                    window_total=new_window["window_total"],
+                    window_started_at=new_window["window_started_at"],
                     opened_at=time.time(),
-                    half_open_probe_inflight=0,
                     half_open_probes=0,
+                    half_open_successes=0,
+                    half_open_failures=0,
                     **({"cooldown_secs": cooldown_secs} if cooldown_secs else {}),
                 )
-                return
-            # CLOSED: bump counters, check trip conditions.
-            consecutive = row["consecutive_failures"] + 1
-            new_window = self._roll_window(row, success=False, policy=policy)
-
-        should_trip = (
-            consecutive >= policy.consecutive_failures
-            or (
-                new_window["window_total"] >= policy.window_size
-                and (new_window["window_failures"] / new_window["window_total"]) >= policy.failure_ratio
-            )
-        )
-
-        if should_trip:
-            self.stats.trips += 1
-            logger.warning('breaker %s/%s TRIPPED (consecutive=%d)', provider, model, consecutive)
-
-        if row is None:
-            # First failure — upsert (creates the row).
-            self._upsert(
-                provider, model,
-                state=BreakerState.OPEN.value if should_trip else BreakerState.CLOSED.value,
-                consecutive_failures=consecutive,
-                window_failures=new_window["window_failures"],
-                window_total=new_window["window_total"],
-                window_started_at=new_window["window_started_at"],
-                **({"opened_at": time.time()} if should_trip else {}),
-                **({"cooldown_secs": cooldown_secs} if cooldown_secs else {}),
-            )
-        elif should_trip:
-            self._update(
-                provider, model,
-                state=BreakerState.OPEN.value,
-                consecutive_failures=consecutive,
-                window_failures=new_window["window_failures"],
-                window_total=new_window["window_total"],
-                window_started_at=new_window["window_started_at"],
-                opened_at=time.time(),
-                half_open_probes=0,
-                **({"cooldown_secs": cooldown_secs} if cooldown_secs else {}),
-            )
-        else:
-            self._update(
-                provider, model,
-                state=BreakerState.CLOSED.value,
-                consecutive_failures=consecutive,
-                window_failures=new_window["window_failures"],
-                window_total=new_window["window_total"],
-                window_started_at=new_window["window_started_at"],
-            )
+            else:
+                self._write_on(
+                    conn,
+                    provider,
+                    model,
+                    state=BreakerState.CLOSED.value,
+                    consecutive_failures=consecutive,
+                    window_failures=new_window["window_failures"],
+                    window_total=new_window["window_total"],
+                    window_started_at=new_window["window_started_at"],
+                    # A first-ever failure records the route's cooldown even
+                    # before the breaker trips, so a later trip inherits the
+                    # upstream-stated duration (e.g. 3600s for a 401).
+                    **(
+                        {"cooldown_secs": cooldown_secs}
+                        if (created or row is None) and cooldown_secs
+                        else {}
+                    ),
+                )
 
     def release_probe(self, provider: str, model: str) -> None:
         """Mark the in-flight half-open probe as completed (success OR failure).
@@ -468,7 +599,14 @@ class CircuitBreaker:
         """
         if not self._config.enabled:
             return
-        self._update(provider, model, half_open_probe_inflight=0)
+        assert self._db is not None
+        with self._db.connection() as conn:
+            conn.execute(
+                "UPDATE breakers SET half_open_probe_inflight = 0 "
+                "WHERE provider = ? AND model = ? AND state = ? "
+                "AND half_open_probe_inflight = 1",
+                (provider, model, BreakerState.HALF_OPEN.value),
+            )
 
     def is_active(self, provider: str, model: str, *, now: float | None = None) -> bool:
         """Return whether the route is still inside an OPEN quarantine window.
@@ -608,12 +746,79 @@ class CircuitBreaker:
 
     # -- internals -------------------------------------------------------
 
+    @contextmanager
+    def _locked_row(
+        self, provider: str, model: str
+    ) -> Iterator[tuple[Any, dict[str, Any] | None, bool]]:
+        """Yield a connection holding a write lock on one breaker row.
+
+        The counters below are read-modify-write, so the read and the write
+        must share one transaction or a concurrent failure is lost. On
+        PostgreSQL the row is locked with ``SELECT ... FOR UPDATE``; on
+        SQLite the whole write transaction is serialized with
+        ``BEGIN IMMEDIATE`` so the read-modify-write is atomic too.
+
+        The caller must issue its write on the yielded connection and let
+        the context manager commit (or roll back on an exception).
+
+        Yields ``(connection, row, created)``. ``created`` is True when this
+        call created the row, so the caller can tell a first-ever failure
+        from a failure on an existing route.
+        """
+        assert self._db is not None
+        with self._db.connection() as conn:
+            created = False
+            if conn.is_postgres:
+                # Ensure there is a row to lock. Concurrent first failures
+                # serialize on the unique key; the subsequent FOR UPDATE
+                # then protects the read-modify-write below.
+                cursor = conn.execute(
+                    "INSERT INTO breakers (provider, model, state) "
+                    "VALUES (?, ?, ?) ON CONFLICT(provider, model) DO NOTHING",
+                    (provider, model, BreakerState.CLOSED.value),
+                )
+                created = getattr(cursor, "rowcount", 0) == 1
+                conn.execute(
+                    "SELECT provider FROM breakers "
+                    "WHERE provider = ? AND model = ? FOR UPDATE",
+                    (provider, model),
+                )
+            else:
+                conn.execute("BEGIN IMMEDIATE")
+                cursor = conn.execute(
+                    "INSERT INTO breakers (provider, model, state) "
+                    "VALUES (?, ?, ?) ON CONFLICT(provider, model) DO NOTHING",
+                    (provider, model, BreakerState.CLOSED.value),
+                )
+                created = getattr(cursor, "rowcount", 0) == 1
+            row = self._select_row(conn, provider, model)
+            yield conn, row, created
+
+    def _select_row(
+        self, conn: Any, provider: str, model: str
+    ) -> dict[str, Any] | None:
+        """Read one breaker row on an existing connection."""
+        columns = (
+            "provider, model, state, consecutive_failures, window_failures, "
+            "window_total, window_started_at, opened_at, cooldown_secs, "
+            "half_open_probe_inflight, half_open_probes, half_open_successes, "
+            "half_open_failures, half_open_epoch, payload_ceiling_bytes"
+        )
+        row = conn.execute(
+            f"SELECT {columns} FROM breakers WHERE provider = ? AND model = ?",
+            (provider, model),
+        ).fetchone()
+        if row is None:
+            return None
+        return dict(zip(columns.replace(" ", "").split(","), row))
+
     def _read(self, provider: str, model: str) -> dict[str, Any] | None:
         assert self._db is not None
         columns = (
             "provider, model, state, consecutive_failures, window_failures, "
             "window_total, window_started_at, opened_at, cooldown_secs, "
-            "half_open_probe_inflight, half_open_probes, payload_ceiling_bytes"
+            "half_open_probe_inflight, half_open_probes, half_open_successes, "
+            "half_open_failures, half_open_epoch, payload_ceiling_bytes"
         )
         with self._db.connection() as conn:
             row = conn.execute(
@@ -641,15 +846,33 @@ class CircuitBreaker:
     def _update(self, provider: str, model: str, **fields: Any) -> None:
         if not fields:
             return
-        sets = ",".join(f"{k}=?" for k in fields.keys())
-        values = [*fields.values(), provider, model]
         assert self._db is not None
         with self._db.connection() as conn:
-            conn.execute(
-                f"UPDATE breakers SET {sets} WHERE provider = ? AND model = ?",
-                values,
-            )
-            conn.commit()
+            self._write_on(conn, provider, model, **fields)
+
+    @staticmethod
+    def _epoch_matches(row: dict[str, Any], epoch: int | None) -> bool:
+        """Whether a probe completion belongs to the current half-open generation.
+
+        Completions without an epoch (legacy callers, operator tools) are
+        accepted: they were admitted by the current generation in practice,
+        and rejecting them would strand a probe lease.
+        """
+        if epoch is None:
+            return True
+        return int(row.get("half_open_epoch") or 0) == int(epoch)
+
+    @staticmethod
+    def _write_on(conn: Any, provider: str, model: str, **fields: Any) -> None:
+        """Write breaker fields on an existing (already locked) connection."""
+        if not fields:
+            return
+        sets = ",".join(f"{k}=?" for k in fields.keys())
+        values = [*fields.values(), provider, model]
+        conn.execute(
+            f"UPDATE breakers SET {sets} WHERE provider = ? AND model = ?",
+            values,
+        )
 
     def _roll_window(self, row: dict[str, Any], *, success: bool,
                      policy: BreakerPolicy) -> dict[str, int]:

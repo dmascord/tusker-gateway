@@ -173,20 +173,54 @@ pruning has its own scheduler, and the committed Grafana password was
 removed and rotated. Evidence:
 `docs/incidents/2026-11-25-gateway-followup-audit.md`.
 
-## Circuit-breaker counter atomicity — OPEN (latent)
+## Circuit-breaker counter atomicity — FIXED (2026-12-14)
 
 `CircuitBreaker.record_failure()` / `record_success()` read the row,
 compute the new counters in Python and write them back in a second
 statement, so two concurrent failures can both read the same value and both
 write the same increment: the second failure is lost and a breaker with a
-threshold of 3 stays closed. The half-open multi-probe accounting has the
-same shape and contradicts the module documentation ("if all admitted
+threshold of 3 stays closed. The half-open multi-probe accounting had the
+same shape and contradicted the module documentation ("if all admitted
 probes succeed, full traffic resumes; if any fails, the breaker reopens").
 
-**Blast radius: latent.** `TUSKER_CIRCUIT_ENABLED=false` in production, so
-the breaker is inert today. The fix needs an atomic
-`UPDATE ... SET counter = counter + 1` (or a per-route lock) plus a
-decision on the probe accounting, which is larger than a patch.
+**Blast radius was latent.** `TUSKER_CIRCUIT_ENABLED=false` in production, so
+the breaker was inert; the fix therefore had to preserve every existing
+behaviour while making the counters atomic.
+
+What changed in `tusker_gateway/circuit_breaker.py`:
+
+- `record_failure()` / `record_success()` now read and write the counters
+  inside **one** transaction that holds the row's write lock — `SELECT ...
+  FOR UPDATE` on PostgreSQL, `BEGIN IMMEDIATE` on SQLite — so a concurrent
+  failure cannot lose an increment.
+- The half-open probe accounting was corrected to the documented contract:
+  the breaker closes only after **every** admitted probe has succeeded, and
+  the first failure reopens it. It previously closed on the first success.
+- A late completion from a superseded half-open generation can no longer
+  close or reopen the breaker. Each `OPEN → HALF_OPEN` transition bumps a
+  `half_open_epoch`; `check()` returns it in `BreakerDecision`, and the
+  endpoint passes it back to `record_success` / `record_failure`, which
+  ignore a completion whose epoch no longer matches.
+- `release_probe()` is now a conditional update (`state = HALF_OPEN AND
+  half_open_probe_inflight = 1`), so a released lease cannot clear a newer
+  probe's flag.
+
+New columns (`half_open_successes`, `half_open_failures`, `half_open_epoch`)
+are added by idempotent migrations on startup, so an existing state store is
+upgraded in place.
+
+Verification: three new regression tests in `tests/test_circuit_breaker.py`
+(concurrent failures do not lose increments; a late probe success cannot
+close a reopened breaker; a multi-probe breaker closes only after all
+succeed) fail against the unfixed tree — the first with
+`consecutive_failures=1` after five concurrent failures. The same scenarios
+were re-run against the production PostgreSQL (throwaway route rows, removed
+afterwards): 8 concurrent failures → `consecutive_failures = 8`. Offline suite
+green (2496 passed, 8 skipped).
+
+Note: the endpoint's two stream-path `record_failure` calls have no
+`decision` in scope, so they keep the unmarked semantics; the breaker
+accepts completions without an epoch so those call sites remain correct.
 
 ## Postgres backup, retention and gateway HA (2026-11-25) — DONE
 
