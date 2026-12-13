@@ -6,9 +6,9 @@ metadata:
   labels:
     app: tusker-gateway
   annotations:
-    tusker.net.au/commit: 74d2d757fafe523c9a6fb948ac2eba7343ac64d0
-    tusker.net.au/image-tag: swarm-alpine-74d2d757fafe523c9a6fb948ac2eba7343ac64d0
-    tusker.net.au/image-digest: sha256:b4b048ec1853bffa68e3db4f4737963ba36ed44270446d93858afde884316b7b
+    tusker.net.au/commit: fc46656fd78e982712dc03b5df97d32201f7cfb7
+    tusker.net.au/image-tag: swarm-alpine-fc46656fd78e982712dc03b5df97d32201f7cfb7
+    tusker.net.au/image-digest: sha256:7b36f89648f0de77565b32de2d56a3ef32204ede2cdf72555cd8115a738a85f7
 spec:
   # Two replicas are safe now that the Codex refresh sequence holds a
   # PostgreSQL advisory lock (see oauth_refresh_lock.py) and all state is in
@@ -38,7 +38,7 @@ spec:
       terminationGracePeriodSeconds: 90
       containers:
       - name: tusker-gateway
-        image: registry.tusker.net.au:5000/tusker-gateway@sha256:b4b048ec1853bffa68e3db4f4737963ba36ed44270446d93858afde884316b7b
+        image: registry.tusker.net.au:5000/tusker-gateway@sha256:7b36f89648f0de77565b32de2d56a3ef32204ede2cdf72555cd8115a738a85f7
         imagePullPolicy: Always
         envFrom:
         - secretRef:
