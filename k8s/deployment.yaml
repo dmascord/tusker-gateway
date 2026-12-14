@@ -515,6 +515,15 @@ spec:
               key: COMMAND_CODE_API_KEY
         - name: TUSKER_RATELIMIT_ENABLED
           value: 'true'
+        # Per-(provider, model) circuit breaker: trips after 5 consecutive
+        # failures (or a 50% failure ratio over a 20-call window), opens for
+        # 60s, then admits a half-open probe. Correctness work landed in
+        # PRs #125/#127/#129 (atomic counters, probe leases, half-open
+        # epochs, stream settlement at the terminal event); enabled here so
+        # a sick route is skipped before selection instead of after an
+        # upstream timeout.
+        - name: TUSKER_CIRCUIT_ENABLED
+          value: 'true'
         - name: TUSKER_RATELIMIT_DEFAULT_RATE
           value: '10'
         - name: TUSKER_RATELIMIT_DEFAULT_BURST
