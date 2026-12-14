@@ -54,7 +54,12 @@ import sys
 # reviewed reality so the gate polices NEW growth again; it is not a licence
 # for further growth in these files.
 MAX_LINES = {
-    "tusker_gateway/endpoints.py": 9_749,
+    # endpoints.py: 9749 -> 10381. Stream settlement wiring: the breaker now
+    # defers success/failure to the stream consumer, so a stream that fails
+    # is not recorded as a success at header time. Adds _BreakerSettlement
+    # carrier, settlement_out parameter, and terminal settlement in both
+    # chat and Responses handlers.
+    "tusker_gateway/endpoints.py": 10_381,
     "tusker_gateway/passthrough.py": 3_842,
     "tusker_gateway/pools.py": 2_490,
     "tusker_gateway/admin.py": 1_752,

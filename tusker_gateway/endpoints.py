@@ -2428,6 +2428,93 @@ async def _normalize_stream(
         yield finish_frame(emitted_finish_reason)
 
 
+class _BreakerSettlement:
+    """Carries the breaker outcome of one upstream attempt to its terminal.
+
+    A streaming attempt's outcome is not known when the upstream call
+    returns: the headers arrive, but the body is consumed later and may
+    still fail. Recording success at header time would mark a route
+    healthy on the strength of bytes that later turned out to be unusable,
+    and a later stream failure could be attributed to a newer breaker
+    generation than the one that admitted the request.
+
+    The helper therefore defers the settlement for streaming requests and
+    hands this carrier back. The consumer settles it exactly once, at the
+    stream's terminal event: success on a clean end, failure with the
+    admitting probe context on an error, and a probe release on cancel.
+    """
+
+    __slots__ = (
+        "breaker",
+        "provider",
+        "model",
+        "probe",
+        "half_open_epoch",
+        "settled",
+        "payload_bytes",
+    )
+
+    def __init__(
+        self,
+        breaker: CircuitBreaker,
+        provider: str,
+        model: str,
+        *,
+        probe: bool,
+        half_open_epoch: int | None,
+        payload_bytes: int = 0,
+    ) -> None:
+        self.breaker = breaker
+        self.provider = provider
+        self.model = model
+        self.probe = probe
+        self.half_open_epoch = half_open_epoch
+        self.settled = False
+        self.payload_bytes = payload_bytes
+
+    @property
+    def pending(self) -> bool:
+        """Whether the attempt still owes the breaker an outcome."""
+        return not self.settled
+
+    def settle_success(self) -> None:
+        """Record a clean terminal stream as a success."""
+        if self.settled:
+            return
+        self.settled = True
+        self.breaker.record_success(
+            self.provider,
+            self.model,
+            probe=self.probe,
+            half_open_epoch=self.half_open_epoch,
+        )
+        if self.payload_bytes > 0:
+            self.breaker.record_accepted_payload(
+                self.provider, self.model, self.payload_bytes
+            )
+
+    def settle_failure(self, *, cooldown_secs: float | None = None) -> None:
+        """Record a failed terminal stream as a failure."""
+        if self.settled:
+            return
+        self.settled = True
+        self.breaker.record_failure(
+            self.provider,
+            self.model,
+            cooldown_secs=cooldown_secs,
+            probe=self.probe,
+            half_open_epoch=self.half_open_epoch,
+        )
+
+    def settle_cancelled(self) -> None:
+        """Release an admitted probe lease without judging the route."""
+        if self.settled:
+            return
+        self.settled = True
+        if self.probe:
+            self.breaker.release_probe(self.provider, self.model)
+
+
 class _PreparedStream:
     """Marker wrapper for a stream whose safe prefix was preflighted."""
 
@@ -5538,12 +5625,18 @@ async def _call_with_pool_fallback(
     conversation_id: str | None = None,
     excluded_candidates: set[tuple[str, str]] | None = None,
     attempt_offset: int = 0,
+    settlement_out: list[_BreakerSettlement] | None = None,
 ) -> tuple[str, str, Any]:
     """Call a pool candidate, trying the next candidate after provider failure.
 
     If `breaker` is set, candidates whose breaker is OPEN are skipped before
     the call is attempted. Successful calls record success; failures (other
     than 429 rate-limit, which uses the cooldown path) record failure.
+
+    For a streaming request the outcome is not known when the upstream call
+    returns, so the breaker settlement is deferred: the carrier is placed in
+    ``settlement_out`` and the consumer must settle it exactly once at the
+    stream's terminal event. A non-streaming request settles immediately.
     """
     extra_body = _build_extra_body(body)
     # Wire-level body size, captured by _json_request_body. Drives the
@@ -5683,18 +5776,34 @@ async def _call_with_pool_fallback(
                 activity=activity,
             )
             if breaker is not None:
-                await asyncio.to_thread(
-                    breaker.record_success,
-                    provider,
-                    model,
-                    probe=decision.state == BreakerState.HALF_OPEN,
-                    half_open_epoch=decision.half_open_epoch,
-                )
-                if payload_bytes > 0:
+                is_probe = decision.state == BreakerState.HALF_OPEN
+                if body.get("stream") and settlement_out is not None:
+                    # A streaming attempt's outcome is unknown until the
+                    # body is consumed: hand the settlement to a consumer
+                    # that opted in, so it can settle at the terminal event.
+                    settlement_out[:] = [
+                        _BreakerSettlement(
+                            breaker,
+                            provider,
+                            model,
+                            probe=is_probe,
+                            half_open_epoch=decision.half_open_epoch,
+                            payload_bytes=payload_bytes,
+                        )
+                    ]
+                else:
                     await asyncio.to_thread(
-                        breaker.record_accepted_payload,
-                        provider, model, payload_bytes,
+                        breaker.record_success,
+                        provider,
+                        model,
+                        probe=is_probe,
+                        half_open_epoch=decision.half_open_epoch,
                     )
+                    if payload_bytes > 0:
+                        await asyncio.to_thread(
+                            breaker.record_accepted_payload,
+                            provider, model, payload_bytes,
+                        )
             _clear_permanently_failed(provider, model)
             return provider, model, result
         except asyncio.TimeoutError as exc:
@@ -6222,18 +6331,37 @@ async def _call_with_pool_fallback(
                 activity=activity,
             )
             if breaker is not None:
-                await asyncio.to_thread(
-                    breaker.record_success,
-                    provider,
-                    model,
-                    probe=decision.state == BreakerState.HALF_OPEN,
-                    half_open_epoch=decision.half_open_epoch,
-                )
-                if payload_bytes > 0:
+                is_probe = decision.state == BreakerState.HALF_OPEN
+                if body.get("stream") and settlement_out is not None:
+                    # The outcome of a streaming attempt is not known yet:
+                    # the body is consumed after this returns and may still
+                    # fail. Defer the settlement to a consumer that opted in
+                    # so the breaker learns the real terminal outcome, and so
+                    # a later failure is attributed to the generation that
+                    # admitted this request.
+                    settlement_out[:] = [
+                        _BreakerSettlement(
+                            breaker,
+                            provider,
+                            model,
+                            probe=is_probe,
+                            half_open_epoch=decision.half_open_epoch,
+                            payload_bytes=payload_bytes,
+                        )
+                    ]
+                else:
                     await asyncio.to_thread(
-                        breaker.record_accepted_payload,
-                        provider, model, payload_bytes,
+                        breaker.record_success,
+                        provider,
+                        model,
+                        probe=is_probe,
+                        half_open_epoch=decision.half_open_epoch,
                     )
+                    if payload_bytes > 0:
+                        await asyncio.to_thread(
+                            breaker.record_accepted_payload,
+                            provider, model, payload_bytes,
+                        )
             _clear_permanently_failed(provider, model)
             if request is not None:
                 # A later candidate succeeded, so the fault recorded by an
@@ -8332,6 +8460,7 @@ async def chat_completions_handler(request: web.Request) -> web.Response | web.S
                 # during a long provider wait.
                 await asyncio.sleep(0)
 
+            settlement: _BreakerSettlement | None = None
             if approved_tool_response is not None:
                 provider = "gateway-approval"
                 target_model = str(body.get("model") or "tusker-gateway")
@@ -8351,6 +8480,7 @@ async def chat_completions_handler(request: web.Request) -> web.Response | web.S
                     body.get("model"),
                 )
             else:
+                settlement_box: list[_BreakerSettlement] = []
                 provider, target_model, result = await _call_with_pool_fallback(
                     config,
                     body,
@@ -8362,7 +8492,9 @@ async def chat_completions_handler(request: web.Request) -> web.Response | web.S
                     initial_selection=semantic_target,
                     request_id=request_id,
                     conversation_id=conversation_id,
+                    settlement_out=settlement_box,
                 )
+                settlement = settlement_box[0] if settlement_box else None
             logger.debug(
                 "selected rid=%s provider=%s model=%s pool=%s",
                 request_id,
@@ -8574,16 +8706,16 @@ async def chat_completions_handler(request: web.Request) -> web.Response | web.S
                                 _quarantine_stream_loop(
                                     config, failed_provider, failed_model, stream_recovery_exc
                                 )
-                            if breaker is not None:
-                                await asyncio.to_thread(
-                                    breaker.record_failure,
-                                    failed_provider,
-                                    failed_model,
+                            if settlement is not None and settlement.pending:
+                                # The stream failed before any visible output:
+                                # settle the attempt that admitted it, with
+                                # the generation it was admitted under.
+                                settlement.settle_failure(
                                     cooldown_secs=(
                                         _cooldown_for_exc(stream_recovery_exc)
                                         if isinstance(stream_recovery_exc, GatewayError)
                                         else None
-                                    ),
+                                    )
                                 )
                             failed_stream = (
                                 result.iterator
@@ -8607,6 +8739,7 @@ async def chat_completions_handler(request: web.Request) -> web.Response | web.S
                                 cycle_fallbacks,
                             )
                             try:
+                                settlement_box = []
                                 provider, target_model, result = await _call_with_pool_fallback(
                                     config,
                                     body,
@@ -8622,7 +8755,9 @@ async def chat_completions_handler(request: web.Request) -> web.Response | web.S
                                         cycle_fallbacks + 1,
                                         max(0, _max_pool_provider_attempts() - 1),
                                     ),
+                                    settlement_out=settlement_box,
                                 )
+                                settlement = settlement_box[0] if settlement_box else None
                             except Exception as retry_exc:
                                 raise stream_recovery_exc from retry_exc
                             request["_stream_cycle_fallback_attempted"] = True
@@ -8645,6 +8780,11 @@ async def chat_completions_handler(request: web.Request) -> web.Response | web.S
                         target_model,
                         exc,
                     )
+                    # The client vanished, not the upstream: the attempt's
+                    # outcome is unknown, so release an admitted probe lease
+                    # without judging the route.
+                    if settlement is not None and settlement.pending:
+                        settlement.settle_cancelled()
                     if budget_recorded and budget is not None and api_key and body is not None:
                         await asyncio.to_thread(budget.refund, api_key, pool_name, budget_charged)
                         budget_recorded = False
@@ -8658,6 +8798,10 @@ async def chat_completions_handler(request: web.Request) -> web.Response | web.S
                         provider,
                         target_model,
                     )
+                    if settlement is not None and settlement.pending:
+                        # Cancelled mid-stream: release the probe lease
+                        # without judging the route.
+                        settlement.settle_cancelled()
                     if budget_recorded and budget is not None and api_key and body is not None:
                         await asyncio.to_thread(budget.refund, api_key, pool_name, budget_charged)
                         budget_recorded = False
@@ -8718,12 +8862,13 @@ async def chat_completions_handler(request: web.Request) -> web.Response | web.S
                     if tool_response_failure:
                         _quarantine_tool_response_failure(config, provider, target_model, exc)
                     _quarantine_stream_loop(config, provider, target_model, exc)
-                    if breaker is not None:
-                        await asyncio.to_thread(
-                            breaker.record_failure,
-                            provider,
-                            target_model,
-                            cooldown_secs=_cooldown_for_exc(exc),
+                    if settlement is not None and settlement.pending:
+                        # The stream failed after the response was committed.
+                        # Settle the attempt that admitted it, with the
+                        # generation it was admitted under, so a stale
+                        # failure cannot reopen a newer generation.
+                        settlement.settle_failure(
+                            cooldown_secs=_cooldown_for_exc(exc)
                         )
                     logger.warning(
                         "stream pump failed rid=%s session=%s provider=%s model=%s "
@@ -8813,6 +8958,11 @@ async def chat_completions_handler(request: web.Request) -> web.Response | web.S
                         await resp.write(sse_done())
                     except (ConnectionResetError, ConnectionError, BrokenPipeError):
                         stream_ok = False
+                    if settlement is not None and settlement.pending:
+                        # The stream completed cleanly: this is the first
+                        # moment the attempt's outcome is known, so the
+                        # breaker learns the route is healthy only now.
+                        settlement.settle_success()
                 finally:
                     # A rejection consumes the pending capture itself; anything
                     # still pending belongs to a turn that was served, so drop
@@ -8820,6 +8970,13 @@ async def chat_completions_handler(request: web.Request) -> web.Response | web.S
                     take_upstream_request(request_id)
                     if "stream_result" in locals():
                         await _close_async_iterator(stream_result)
+                    # Safety net: an early exit (an exception between the
+                    # helper and the terminals above, or a path that never
+                    # consumed the stream) must not strand an admitted
+                    # probe's lease. The explicit terminals already set
+                    # ``settled``, so this is a no-op on the normal paths.
+                    if settlement is not None and settlement.pending:
+                        settlement.settle_cancelled()
                     stop.set()
                     try:
                         await asyncio.wait_for(hb_task, timeout=hb_interval + 1.0)
@@ -9296,6 +9453,7 @@ async def _responses_handler_impl(request: web.Request) -> web.Response | web.St
             )
             await asyncio.sleep(0)
 
+        settlement_box: list[_BreakerSettlement] = []
         provider, target_model, result = await _call_with_pool_fallback(
             config,
             chat_body,
@@ -9307,7 +9465,9 @@ async def _responses_handler_impl(request: web.Request) -> web.Response | web.St
             initial_selection=semantic_target,
             request_id=request.get("_request_id"),
             conversation_id=conversation_id,
+            settlement_out=settlement_box if body.get("stream") else None,
         )
+        settlement = settlement_box[0] if settlement_box else None
 
         # Mirror the chat handler: cache entries must carry the client-facing
         # model so cross-endpoint hits never leak the concrete upstream id.
@@ -9365,23 +9525,37 @@ async def _responses_handler_impl(request: web.Request) -> web.Response | web.St
             try:
                 async for chunk in response_stream:
                     await stream_resp.write(chunk)
+                if settlement is not None and settlement.pending:
+                    settlement.settle_success()
             except (ConnectionResetError, ConnectionError, BrokenPipeError):
                 logger.info("responses stream client disconnected")
                 request["_stream_error"] = "client_disconnected"
+                if settlement is not None and settlement.pending:
+                    settlement.settle_cancelled()
                 if budget_recorded and budget is not None and api_key:
                     await asyncio.to_thread(budget.refund, api_key, pool_name, budget_charged)
             except asyncio.CancelledError:
                 request["_stream_error"] = "stream_cancelled"
+                if settlement is not None and settlement.pending:
+                    settlement.settle_cancelled()
                 if budget_recorded and budget is not None and api_key:
                     await asyncio.to_thread(budget.refund, api_key, pool_name, budget_charged)
                     budget_recorded = False
                 raise
-            except Exception:
+            except Exception as stream_exc:
                 logger.warning("responses stream pump failed", exc_info=True)
                 request["_stream_error"] = "upstream_stream_error"
+                if settlement is not None and settlement.pending:
+                    settlement.settle_failure(
+                        cooldown_secs=_cooldown_for_exc(stream_exc)
+                    )
                 if budget_recorded and budget is not None and api_key:
                     await asyncio.to_thread(budget.refund, api_key, pool_name, budget_charged)
             finally:
+                # Safety net: any path that leaves the stream unconsumed must
+                # not strand an admitted probe's lease.
+                if settlement is not None and settlement.pending:
+                    settlement.settle_cancelled()
                 await _close_async_iterator(response_stream)
                 await _stop_stream_heartbeat()
             return stream_resp

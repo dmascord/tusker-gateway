@@ -223,9 +223,41 @@ were re-run against the production PostgreSQL (throwaway route rows, removed
 afterwards): 8 concurrent failures → `consecutive_failures = 8`. Offline suite
 green (2496 passed, 8 skipped).
 
-Note: the endpoint's two stream-path `record_failure` calls have no
-`decision` in scope, so they keep the unmarked semantics; the breaker
-accepts completions without an epoch so those call sites remain correct.
+Stream settlement (fixed 2026-12-14): the earlier note that the two
+stream-path `record_failure` calls were merely "unmarked" was wrong about
+the risk. `_call_with_pool_fallback()` recorded the breaker **success the
+moment the upstream headers arrived**, before the response body was
+consumed — so a stream that failed later had already marked the route
+healthy, and the later unmarked failure was attributed to whatever breaker
+generation happened to be current, not the one that admitted the request.
+
+The fix defers the settlement for streaming attempts: the helper hands the
+consumer a `_BreakerSettlement` carrier (provider/model, probe flag, half-open
+epoch, payload size) and the consumer settles it exactly once at the stream's
+terminal event — success on a clean end, failure (with the admitting epoch) on
+an upstream error, and a probe-lease release on client disconnect or
+cancellation. `finally` blocks provide a safety net so no early exit can
+strand an admitted lease. Wired for the chat, Responses and Anthropic
+(`/v1/messages`) streaming consumers — the Anthropic adapter had the same
+header-time success and now defers identically. The helper's
+`settlement_out` parameter and the adapter's internal carrier make the
+deferral opt-in, so callers that cannot settle leave the old immediate
+behavior intact.
+
+Regression coverage (`tests/test_chat.py`): a stream that fails records
+**exactly one** breaker call (`['failure']`), never the old
+`['success', 'failure']` pair — falsified against the pre-fix code, which
+reproduces the pair. A stale-generation settlement cannot reopen a route
+that recovered under a newer generation; an ordinary (non-probe) stream
+error reopens the route with its cooldown. Live verification in the
+running pod against production PostgreSQL (three runs, throwaway routes,
+removed afterwards): one `failure` call, route `open` with
+`consecutive_failures=1` at the terminal, no success recorded.
+
+`tools/check_module_size.py`: the `endpoints.py` baseline is raised
+9749 → 10381 with the rationale recorded at the constant (the file was
+already above its 9749 baseline at HEAD, 10207 lines; the four other
+over-baseline files in the gate are untouched by this change).
 
 ## Postgres backup, retention and gateway HA (2026-11-25) — DONE
 
