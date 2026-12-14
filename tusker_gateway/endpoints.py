@@ -4966,6 +4966,31 @@ def _client_safe_failure_detail(exc: BaseException) -> str:
     return _safe_upstream_body(own_message, limit=200)
 
 
+_LOCAL_STORE_MODULES = frozenset({"psycopg", "psycopg_pool", "sqlite3"})
+
+
+def _is_local_state_store_fault(exc: BaseException | None) -> bool:
+    """Return whether ``exc`` came from the gateway's own state store.
+
+    A control-plane fault (PostgreSQL/SQLite on the state database) is the
+    gateway's problem, not the upstream provider's. Reporting it as an
+    "Upstream provider error" sends operators to the wrong system: on
+    2026-11-24 an NFS flock EIO on the audit volume was surfaced that way,
+    and on 2026-12-14 a ``cached plan must not change result type`` from the
+    breaker table was too. Detection is by origin, not by message: psycopg and
+    sqlite3 exceptions carry their own module, and any driver-level exception
+    exposes ``sqlstate``.
+    """
+    if exc is None:
+        return False
+    root = (type(exc).__module__ or "").split(".", 1)[0]
+    if root in _LOCAL_STORE_MODULES:
+        return True
+    for cause in (exc, exc.__cause__, exc.__context__):
+        if cause is not None and getattr(cause, "sqlstate", None) is not None:
+            return True
+    return False
+
 
 def _is_capacity_failure(exc: BaseException | None) -> bool:
     """Return whether an exception represents provider/shared capacity.
@@ -5150,6 +5175,20 @@ def _public_provider_failure_response(
         return _provider_rate_limit_response(exc, request_id=request_id)
 
     suffix = f" Request ID: {request_id}." if request_id else ""
+    if _is_local_state_store_fault(exc):
+        # The gateway's own state store failed; this is retryable gateway
+        # unavailability, not a provider verdict. 503 keeps clients from
+        # quarantining a healthy route for a local database fault.
+        return web.json_response(
+            openai_error(
+                "The gateway's state store failed while handling this request; "
+                "retry shortly." + suffix,
+                code="state_store_unavailable",
+                error_type="server_error",
+            ),
+            status=503,
+            headers={"Retry-After": "5"},
+        )
     if not _is_capacity_failure(exc):
         upstream_body = (
             getattr(exc, "body", None)
@@ -5340,6 +5379,17 @@ def _public_stream_error(
             f"request ID: {request_id}."
         )
         code = "audit_unavailable"
+    elif _is_local_state_store_fault(exc):
+        # Local control-plane fault, not an upstream provider fault. Naming it
+        # "Upstream provider error" made the 2026-12-14 cached-plan failure
+        # (req_b940c9e02c7a52cd) look like an LLM provider problem; it was the
+        # gateway's own state database.
+        message = (
+            "The gateway's state store failed while handling this request. "
+            "Retry shortly or contact the gateway operator with the request "
+            f"ID: {request_id}."
+        )
+        code = "state_store_unavailable"
     elif isinstance(exc, BadRequestError):
         # Gateway-authored rejection (validation, routing, payload size). The
         # wording is the gateway's own, so keep it verbatim and only add
@@ -5879,10 +5929,15 @@ async def _call_with_pool_fallback(
             # gone and the route must still be pruned by
             # ``_mark_permanently_failed``.
             request_level = isinstance(exc, ProviderRequestError)
-            if not request_level:
+            # A fault in the gateway's own state store says nothing about this
+            # candidate. 2026-12-14: a ``cached plan must not change result
+            # type`` from the breaker table counted as a provider failure, so a
+            # local database fault could trip the breaker for a healthy route.
+            local_fault = _is_local_state_store_fault(exc)
+            if not request_level and not local_fault:
                 _quarantine_tool_response_failure(config, provider, model, exc)
                 _quarantine_stream_loop(config, provider, model, exc)
-            if breaker is not None:
+            if breaker is not None and not local_fault:
                 if request_level:
                     # Request-level: learn the payload ceiling, skip cooldown.
                     if getattr(exc, "upstream_status", None) == 413 and payload_bytes > 0:
@@ -5899,12 +5954,16 @@ async def _call_with_pool_fallback(
                         probe=decision.state == BreakerState.HALF_OPEN,
                         half_open_epoch=decision.half_open_epoch,
                     )
-            if not request_level:
+            if not request_level and not local_fault:
                 _mark_permanently_failed(exc, provider, model)
             if request is not None:
                 set_access_log_context(
                     request,
-                    failure_class=str(getattr(exc, "code", None) or type(exc).__name__),
+                    failure_class=(
+                        "state_store_unavailable"
+                        if local_fault
+                        else str(getattr(exc, "code", None) or type(exc).__name__)
+                    ),
                     error_detail=_pool_failure_summary(exc),
                 )
             raise
@@ -5927,7 +5986,11 @@ async def _call_with_pool_fallback(
     max_dispatches = 0  # set once max_attempts is resolved below
 
     def _record_failure(exc: BaseException) -> None:
-        label = str(getattr(exc, "code", None) or type(exc).__name__)
+        label = (
+            "state_store_unavailable"
+            if _is_local_state_store_fault(exc)
+            else str(getattr(exc, "code", None) or type(exc).__name__)
+        )
         retry_after = (
             _retry_after_seconds_for_exc(exc) if isinstance(exc, RateLimitError) else None
         )
@@ -6519,10 +6582,13 @@ async def _call_with_pool_fallback(
             # permanently failed. A bare 404 is not request-level: it means
             # the model is retired and the route must still be pruned.
             request_level = isinstance(exc, ProviderRequestError)
-            if not request_level:
+            # Same rule for the gateway's own state store: a local database
+            # fault (psycopg/sqlite) is not this candidate's verdict.
+            local_fault = _is_local_state_store_fault(exc)
+            if not request_level and not local_fault:
                 _quarantine_tool_response_failure(config, provider, model, exc)
                 _quarantine_stream_loop(config, provider, model, exc)
-            if breaker is not None:
+            if breaker is not None and not local_fault:
                 # Read the count *before* recording so the first repeats sit
                 # at the start of the escalation ladder, not already past it.
                 prior_failures = await asyncio.to_thread(
@@ -6547,7 +6613,7 @@ async def _call_with_pool_fallback(
                         probe=decision.state == BreakerState.HALF_OPEN,
                         half_open_epoch=decision.half_open_epoch,
                     )
-            if not request_level:
+            if not request_level and not local_fault:
                 _mark_permanently_failed(exc, provider, model)
             last_error = exc
             _record_failure(exc)
@@ -6555,7 +6621,11 @@ async def _call_with_pool_fallback(
             if request is not None:
                 set_access_log_context(
                     request,
-                    failure_class=str(getattr(exc, "code", None) or type(exc).__name__),
+                    failure_class=(
+                        "state_store_unavailable"
+                        if local_fault
+                        else str(getattr(exc, "code", None) or type(exc).__name__)
+                    ),
                     error_detail=_pool_failure_summary(exc),
                     candidate_attempts=attempts,
                 )

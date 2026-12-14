@@ -59,7 +59,17 @@ MAX_LINES = {
     # is not recorded as a success at header time. Adds _BreakerSettlement
     # carrier, settlement_out parameter, and terminal settlement in both
     # chat and Responses handlers.
-    "tusker_gateway/endpoints.py": 10_381,
+    # endpoints.py: 10381 -> 10431. Cached-plan incident
+    # (2026-12-14-cached-plan-invalidation): _is_local_state_store_fault()
+    # plus one terminal branch in each public error path, so a fault in the
+    # gateway's own state database is named `state_store_unavailable`
+    # (HTTP 503 for non-stream) instead of being rendered as "Upstream
+    # provider error: <driver text>".
+    # endpoints.py: 10431 -> 10451. Same incident, provider-health
+    # accounting: a local store fault in either failover handler no longer
+    # counts against the candidate's breaker, and the access log names it
+    # `state_store_unavailable` instead of the driver class.
+    "tusker_gateway/endpoints.py": 10_451,
     "tusker_gateway/passthrough.py": 3_842,
     "tusker_gateway/pools.py": 2_490,
     "tusker_gateway/admin.py": 1_752,
