@@ -22,6 +22,7 @@ from typing import Any, AsyncIterator, Callable
 import aiohttp
 
 from tusker_gateway.cooldown import (
+    MODEL_SCOPED_COOLDOWN_PROVIDERS,
     _QUOTA_HINTS,
     global_tracker,
     is_model_unavailable_error,
@@ -2954,8 +2955,14 @@ class PassthroughClient:
             _persist_cooldown(self._config, provider, model, seconds)
             if tracker.record_failure(provider):
                 provider_seconds = 300.0
-                tracker.cooldown(provider, "", provider_seconds)
-                _persist_cooldown(self._config, provider, "", provider_seconds)
+                # A model-scoped provider publishes per-model limits, so one
+                # model's quota exhaustion must not quarantine its siblings
+                # (e.g. Command Code's free routes while one paid route is
+                # cooled). Only a provider-wide sentinel keeps the whole
+                # provider out.
+                if provider.lower() not in MODEL_SCOPED_COOLDOWN_PROVIDERS:
+                    tracker.cooldown(provider, "", provider_seconds)
+                    _persist_cooldown(self._config, provider, "", provider_seconds)
 
         logger.warning(
             "provider stream setup failed provider=%s model=%s status=%s cooldown=%s body=%s",
@@ -3343,19 +3350,23 @@ class PassthroughClient:
             logger.debug("quality recorded %s/%s success=False", provider, model)
             tracker = global_tracker()
             if tracker.record_failure(provider):
-                tracker.cooldown(provider, "", 300.0)  # Provider-level cooldown
-                try:
-                    from tusker_gateway.persistent_cooldown import PersistentCooldownStore
-                    from pathlib import Path
+                # A model-scoped provider publishes per-model limits, so one
+                # model's quota exhaustion must not quarantine its siblings.
+                if provider.lower() not in MODEL_SCOPED_COOLDOWN_PROVIDERS:
+                    tracker.cooldown(provider, "", 300.0)  # Provider-level cooldown
+                    try:
+                        from tusker_gateway.persistent_cooldown import PersistentCooldownStore
+                        from pathlib import Path
 
-                    db_path = (
-                        Path(self._config.get("quality_db_path", "data/quality.db")).parent
-                        / "cooldowns.db"
-                    )
-                    store = PersistentCooldownStore(db_path=db_path)
-                    store.record_provider(provider, 300.0)
-                except Exception:
-                    pass
+                        db_path = (
+                            Path(self._config.get("quality_db_path", "data/quality.db")).parent
+                            / "cooldowns.db"
+                        )
+                        store = PersistentCooldownStore(db_path=db_path)
+                        store.record_provider(provider, 300.0)
+                    except Exception:
+                        pass
+
             # Model unavailable: exclude from rotation until explicitly cleared.
             status_code = getattr(exc, "upstream_status", None)
             if status_code in (404, 410) or (

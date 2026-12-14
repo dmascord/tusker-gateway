@@ -83,3 +83,44 @@ def test_rehydrate_imports_provider_wide_sentinels(tmp_path):
     # The empty-model sentinel covers every model on the provider.
     assert tracker.is_cooldown("p", "any-model")
     assert tracker.is_cooldown("p", "other-model")
+
+
+def test_rehydrate_does_not_resurrect_model_scoped_provider_mirror(tmp_path):
+    """A stale provider-wide row for a model-scoped provider must not
+    quarantine its healthy siblings after a restart.
+
+    On 2026-12-14 Command Code's paid deepseek route exhausted credits and
+    the gateway wrote a provider-wide mirror. After treating Command Code as
+    model-scoped, that mirror must be deleted on hydration so the free
+    Muse/Beam/Flint/Glyph/Crux routes remain selectable.
+    """
+    store = _store(tmp_path)
+    store.record_provider("commandcode", 3600.0)
+
+    tracker = CooldownTracker()
+
+    # Simulate startup hydration of this replica (or a periodic rehydrate).
+    store.hydrate_providers(tracker)
+
+    # The provider-wide mirror must not block any model on commandcode.
+    assert not tracker.is_cooldown("commandcode", "meta/muse-ember-1.1:free")
+    assert not tracker.is_cooldown("commandcode", "reflection/beam-contributor:free")
+    assert not tracker.is_cooldown("commandcode", "recursive/flint-v1.1:free")
+    assert not tracker.is_cooldown("commandcode", "stealth/glyph-cluster:free")
+    assert not tracker.is_cooldown("commandcode", "stealth/crux-alpha:free")
+
+
+def test_rehydrate_deletes_stale_model_scoped_provider_mirror(tmp_path):
+    """Periodic rehydration must also clear stale provider-wide mirrors."""
+    store = _store(tmp_path)
+    store.record_provider("commandcode", 3600.0)
+
+    tracker = CooldownTracker()
+
+    store.rehydrate(tracker)
+
+    assert not tracker.is_cooldown("commandcode", "meta/muse-ember-1.1:free")
+    assert not tracker.is_cooldown("commandcode", "reflection/beam-contributor:free")
+    assert not tracker.is_cooldown("commandcode", "recursive/flint-v1.1:free")
+    assert not tracker.is_cooldown("commandcode", "stealth/glyph-cluster:free")
+    assert not tracker.is_cooldown("commandcode", "stealth/crux-alpha:free")
