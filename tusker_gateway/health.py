@@ -149,23 +149,26 @@ def _provider_health_breakdown(
                 configured.setdefault(provider, []).append((str(pool_name), model))
 
     selectable: dict[str, int] = {}
+    # One bulk read of the open-breaker routes instead of one query per
+    # configured model: this handler runs on the liveness path, where a
+    # per-route round-trip made /health far slower than /ready and pushed it
+    # past the kubelet probe timeout. The read is needed by the
+    # breaker_open_models breakdown too, so it is taken outside the pool
+    # manager branch — scoping it there emptied the breakdown whenever no
+    # manager was present.
+    breaker = request.app.get("breaker")
+    active_breaker_routes: set[tuple[str, str]] = set()
+    if breaker is not None and hasattr(breaker, "active_open_routes"):
+        active_breaker_routes = {
+            (_normalise_provider_name(p), m) for p, m in breaker.active_open_routes()
+        }
     if manager is not None and isinstance(model_map, dict):
         from tusker_gateway.cooldown import global_tracker
         from tusker_gateway.cooldown import is_permanently_failed
         from tusker_gateway.pools import is_general_chat_model
 
         credentials = _credential_pool_sizes(request, cfg)
-        breaker = request.app.get("breaker")
         tracker = global_tracker()
-        # One bulk read of the open-breaker routes instead of one query per
-        # configured model: this handler runs on the liveness path, where a
-        # per-route round-trip made /health far slower than /ready and
-        # pushed it past the kubelet probe timeout.
-        active_breaker_routes: set[tuple[str, str]] = set()
-        if breaker is not None and hasattr(breaker, "active_open_routes"):
-            active_breaker_routes = {
-                (_normalise_provider_name(p), m) for p, m in breaker.active_open_routes()
-            }
         for pool_name, specs in model_map.items():
             pool = getattr(manager, "pools", {}).get(pool_name)
             catalog_unavailable = (
@@ -203,7 +206,6 @@ def _provider_health_breakdown(
         cooldown_models.setdefault(provider, []).append(str(entry.get("model", "")))
     for entry in cooldowns.get("providers", ()):
         cooldown_providers.add(_normalise_provider_name(entry.get("provider")))
-    breaker = request.app.get("breaker")
     breaker_open: dict[str, list[str]] = {}
     try:
         breaker_rows = breaker.snapshot() if breaker is not None else {}

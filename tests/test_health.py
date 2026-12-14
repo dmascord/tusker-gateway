@@ -197,6 +197,35 @@ def test_health_breaker_diagnostics_only_report_active_quarantines(tmp_path):
     assert provider["breaker_open_models"] == ["active"]
 
 
+def test_health_reports_open_breakers_without_a_pool_manager(tmp_path):
+    """Active quarantines must be reported even when no pool manager exists.
+
+    The bulk breaker read is needed by the ``breaker_open_models`` breakdown
+    regardless of whether a pool manager is present; scoping it to the
+    manager branch silently emptied the breakdown.
+    """
+    cfg = {
+        "providers": {"opencode-go": DEFAULT_PROVIDER_REGISTRY["opencode-go"]},
+        "provider_api_keys": {"opencode-go": "secret-value"},
+        "pools": {},
+    }
+    breaker = CircuitBreaker(
+        BreakerConfig(
+            enabled=True,
+            path=str(tmp_path / "breaker.db"),
+            policy=BreakerPolicy(consecutive_failures=1, cooldown_secs=60),
+        )
+    )
+    breaker.record_failure("opencode-go", "active", cooldown_secs=60)
+
+    response = health_handler(
+        SimpleNamespace(app={"config": cfg, "pool_manager": None, "breaker": breaker})
+    )
+    provider = json.loads(response.text)["provider_health"]["opencode-go"]
+
+    assert provider["breaker_open_models"] == ["active"]
+
+
 @pytest.mark.asyncio
 async def test_status_requires_auth(client):
     resp = await client.get("/status", headers=HEADERS_NO_AUTH)
