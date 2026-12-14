@@ -228,9 +228,34 @@ def _strip_apim_luna_temperature(body: dict[str, Any], provider: str) -> None:
         body.pop("temperature", None)
 
 
+# Routes whose upstream is Meta's Model API, directly or through a host that
+# forwards to it. Meta accepts only ``tool_choice: "auto"`` and rejects
+# ``"none"``, ``"required"``, and named function choices with HTTP 400
+# ("only `\"auto\"` is supported for `tool_choice`"). Command Code and
+# OpenCode Go both proxy these Muse slugs to that upstream.
+_META_UPSTREAM_PROVIDERS = frozenset({"commandcode", "opencode-go"})
+_META_UPSTREAM_MODEL_PREFIXES = ("meta/muse-", "muse-ember", "muse-spark", "muse-wonder")
+
+
+def _meta_upstream_route(provider: str, model: str) -> bool:
+    """Return whether the route's upstream implements Meta's tool contract."""
+    p = provider.lower().strip()
+    if p == "meta":
+        return True
+    if p not in _META_UPSTREAM_PROVIDERS:
+        return False
+    slug = model.lower().strip()
+    return slug.startswith(_META_UPSTREAM_MODEL_PREFIXES)
+
+
 def _normalize_meta_tool_choice(body: dict[str, Any], provider: str) -> None:
-    """Adapt Meta's restricted ``tool_choice`` contract without weakening it."""
-    if provider.lower() != "meta":
+    """Adapt Meta's restricted ``tool_choice`` contract without weakening it.
+
+    The gateway keeps enforcing the client's required/named constraint after
+    the upstream stream is parsed, so downgrading the upstream request to
+    ``auto`` does not weaken the contract the client asked for.
+    """
+    if not _meta_upstream_route(provider, str(body.get("model", ""))):
         return
     choice = body.get("tool_choice")
     if choice == "none":
