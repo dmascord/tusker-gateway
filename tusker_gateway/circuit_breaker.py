@@ -109,6 +109,13 @@ class BreakerPolicy:
     failure_ratio: float = 0.5
     cooldown_secs: float = 60.0
     half_open_max_probes: int = 1
+    # How long an admitted half-open probe may hold its lease before the
+    # breaker reclaims it as abandoned. A probe that never completes
+    # (cancelled dispatch, stranded upstream, killed worker) otherwise
+    # blocks the route until a process restart runs startup recovery.
+    # The value must exceed the longest possible in-flight attempt, so a
+    # live probe is never stolen from under a running request.
+    probe_lease_secs: float = 900.0
 
 
 @dataclass
@@ -284,6 +291,17 @@ class CircuitBreaker:
                     + ("IF NOT EXISTS " if self._db.is_postgres else "")
                     + "payload_ceiling_bytes INTEGER"
                 )
+            # Migration: add lease_expires_at for half-open probe leases. A
+            # probe that never completes (cancelled dispatch, stranded
+            # upstream, worker killed mid-request) leaves inflight=1 and
+            # blocks the route until a restart runs startup recovery.
+            # Stale leases self-heal once the TTL elapses instead.
+            if "lease_expires_at" not in cols:
+                conn.execute(
+                    "ALTER TABLE breakers ADD COLUMN "
+                    + ("IF NOT EXISTS " if self._db.is_postgres else "")
+                    + "lease_expires_at REAL"
+                )
             # A half-open reservation belongs to the process that made the
             # probe. If that process was restarted or killed while the
             # request was in flight, the persisted reservation would
@@ -292,7 +310,7 @@ class CircuitBreaker:
             conn.execute(
                 "UPDATE breakers SET state = ?, half_open_probe_inflight = 0, "
                 "half_open_probes = 0, half_open_successes = 0, "
-                "half_open_failures = 0, opened_at = ? "
+                "half_open_failures = 0, opened_at = ?, lease_expires_at = NULL "
                 "WHERE state = ? AND half_open_probe_inflight > 0",
                 (BreakerState.OPEN.value, time.time(), BreakerState.HALF_OPEN.value),
             )
@@ -468,40 +486,67 @@ class CircuitBreaker:
                 "state = ?, half_open_probes = half_open_probes + 1, "
                 "half_open_probe_inflight = half_open_probe_inflight + 1, "
                 "half_open_epoch = half_open_epoch + "
-                "CASE WHEN state = ? THEN 1 ELSE 0 END"
+                "CASE WHEN state = ? THEN 1 ELSE 0 END, "
+                "lease_expires_at = ?"
             )
             with self._db.connection() as conn:
                 cursor = conn.execute(
                     f"UPDATE breakers SET {sets} WHERE {where} "
                     "RETURNING half_open_epoch",
-                    (BreakerState.HALF_OPEN.value, BreakerState.OPEN.value, *params),
+                    (
+                        BreakerState.HALF_OPEN.value,
+                        BreakerState.OPEN.value,
+                        time.time() + self._policy_for(provider).probe_lease_secs,
+                        *params,
+                    ),
                 )
                 row = cursor.fetchone()
                 if row is None:
                     return None
                 return int(row[0])
         else:
-            # Already in HALF_OPEN: atomically increment probe count if under
-            # limit, and read back the generation's epoch.
-            where = (
-                "provider = ? AND model = ? AND state = ? "
-                "AND half_open_probes < ?"
-            )
-            params = (
-                provider,
-                model,
-                BreakerState.HALF_OPEN.value,
-                max_probes,
-            )
-            sets = (
-                "half_open_probes = half_open_probes + 1, "
-                "half_open_probe_inflight = half_open_probe_inflight + 1"
-            )
+            # Already in HALF_OPEN: reclaim an abandoned lease whose TTL
+            # has expired, then atomically increment the probe count if
+            # under limit and read back the generation's epoch.
+            #
+            # A probe that never completes (cancelled dispatch, stranded
+            # upstream, killed worker) would otherwise hold the route's
+            # probe slot until a process restart ran startup recovery.
+            # Reclaiming on TTL keeps the route self-healing.
+            lease_secs = self._policy_for(provider).probe_lease_secs
             with self._db.connection() as conn:
+                conn.execute(
+                    "UPDATE breakers SET half_open_probe_inflight = 0, "
+                    "half_open_probes = 0, lease_expires_at = NULL "
+                    "WHERE provider = ? AND model = ? AND state = ? "
+                    "AND half_open_probe_inflight > 0 "
+                    "AND (lease_expires_at IS NULL OR lease_expires_at <= ?)",
+                    (
+                        provider,
+                        model,
+                        BreakerState.HALF_OPEN.value,
+                        time.time(),
+                    ),
+                )
+                where = (
+                    "provider = ? AND model = ? AND state = ? "
+                    "AND half_open_probes < ?"
+                )
+                params = (
+                    provider,
+                    model,
+                    BreakerState.HALF_OPEN.value,
+                    max_probes,
+                )
+                sets = (
+                    "half_open_probes = half_open_probes + 1, "
+                    "half_open_probe_inflight = half_open_probe_inflight + 1, "
+                    "lease_expires_at = ?"
+                )
                 cursor = conn.execute(
                     f"UPDATE breakers SET {sets} WHERE {where} "
                     "RETURNING half_open_epoch",
-                    params,
+                    (time.time() + lease_secs, *params),
                 )
                 row = cursor.fetchone()
                 if row is None:
@@ -562,6 +607,7 @@ class CircuitBreaker:
                         half_open_probes=0,
                         half_open_successes=0,
                         half_open_failures=0,
+                        lease_expires_at=None,
                     )
                 else:
                     self._write_on(
@@ -572,6 +618,7 @@ class CircuitBreaker:
                             0, int(row["half_open_probe_inflight"] or 0) - 1
                         ),
                         half_open_successes=successes,
+                        lease_expires_at=None,
                     )
                 return
             # CLOSED: roll the window.
@@ -645,6 +692,7 @@ class CircuitBreaker:
                         half_open_probes=0,
                         half_open_successes=0,
                         half_open_failures=int(row["half_open_failures"] or 0) + 1,
+                        lease_expires_at=None,
                         **({"cooldown_secs": cooldown_secs} if cooldown_secs else {}),
                     )
                     return
@@ -715,7 +763,7 @@ class CircuitBreaker:
         with self._db.connection() as conn:
             conn.execute(
                 "UPDATE breakers SET half_open_probe_inflight = 0, "
-                "half_open_probes = 0 "
+                "half_open_probes = 0, lease_expires_at = NULL "
                 "WHERE provider = ? AND model = ? AND state = ? "
                 "AND half_open_probes > 0",
                 (provider, model, BreakerState.HALF_OPEN.value),
@@ -1017,7 +1065,8 @@ class CircuitBreaker:
             "provider, model, state, consecutive_failures, window_failures, "
             "window_total, window_started_at, opened_at, cooldown_secs, "
             "half_open_probe_inflight, half_open_probes, half_open_successes, "
-            "half_open_failures, half_open_epoch, payload_ceiling_bytes"
+            "half_open_failures, half_open_epoch, payload_ceiling_bytes, "
+            "lease_expires_at"
         )
         row = conn.execute(
             f"SELECT {columns} FROM breakers WHERE provider = ? AND model = ?",
@@ -1033,7 +1082,8 @@ class CircuitBreaker:
             "provider, model, state, consecutive_failures, window_failures, "
             "window_total, window_started_at, opened_at, cooldown_secs, "
             "half_open_probe_inflight, half_open_probes, half_open_successes, "
-            "half_open_failures, half_open_epoch, payload_ceiling_bytes"
+            "half_open_failures, half_open_epoch, payload_ceiling_bytes, "
+            "lease_expires_at"
         )
         with self._db.connection() as conn:
             row = conn.execute(
@@ -1124,6 +1174,7 @@ def load_circuit_config_from_env(env: dict[str, str] | None = None) -> BreakerCo
             window_size=int(env.get("TUSKER_CIRCUIT_WINDOW", "20")),
             failure_ratio=float(env.get("TUSKER_CIRCUIT_RATIO", "0.5")),
             cooldown_secs=float(env.get("TUSKER_CIRCUIT_COOLDOWN", "60")),
+            probe_lease_secs=float(env.get("TUSKER_CIRCUIT_PROBE_LEASE_SECS", "900")),
         ),
     )
 
