@@ -23,9 +23,9 @@ def test_meta_provider_registered():
     assert pc.name == "meta"
     assert pc.kind == "bearer"
     assert pc.base_url == "https://api.meta.ai/v1"
-    assert pc.chat_path == "/v1/chat/completions"
+    assert pc.chat_path == "/chat/completions"
     assert pc.auth_env == "META_AI_API_KEY"
-    assert pc.models_path == "/v1/models"
+    assert pc.models_path == "/models"
     assert pc.zdr_ok is False
 
 

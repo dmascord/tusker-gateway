@@ -825,9 +825,9 @@ DEFAULT_PROVIDER_REGISTRY: dict[str, ProviderConfig] = {
         "meta",
         "bearer",
         "https://api.meta.ai/v1",
-        "/v1/chat/completions",
+        "/chat/completions",
         auth_env="META_AI_API_KEY",
-        models_path="/v1/models",
+        models_path="/models",
         zdr_ok=False,
     ),
     "openai-codex": ProviderConfig(
