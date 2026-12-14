@@ -864,15 +864,23 @@ spec:
           httpGet:
             path: /ready
             port: 8642
+          # /ready walks the pool graph and reads live credential/cooldown
+          # state; it also exceeded the 3s timeout under load and took the
+          # pod out of the load balancer.
           periodSeconds: 5
-          timeoutSeconds: 3
+          timeoutSeconds: 10
           failureThreshold: 6
         livenessProbe:
           httpGet:
             path: /health
             port: 8642
+          # /health aggregates provider health and reads the breaker table.
+          # It took ~200-400ms under load and briefly exceeded 3s, which
+          # killed otherwise-healthy pods (see the "context deadline
+          # exceeded" liveness failures). A 10s timeout tolerates a slow
+          # health read; failureThreshold 3 keeps the 90s restart budget.
           periodSeconds: 30
-          timeoutSeconds: 3
+          timeoutSeconds: 10
           failureThreshold: 3
         lifecycle:
           preStop:

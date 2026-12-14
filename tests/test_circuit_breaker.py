@@ -4,6 +4,8 @@ from __future__ import annotations
 import os
 import time
 
+from contextlib import contextmanager
+
 import logging
 
 import pytest
@@ -274,6 +276,59 @@ def test_is_active_ignores_expired_open_row(tmp_breaker_path):
     row = cb._read("p", "m")
     assert row is not None
     assert cb.is_active("p", "m", now=float(row["opened_at"]) + 1.1) is False
+
+
+def test_active_open_routes_reads_all_routes_in_one_query(tmp_breaker_path):
+    """The health view checks every configured route; it must not do N queries."""
+    cb = CircuitBreaker(_cfg(tmp_breaker_path, consecutive_failures=1, cooldown_secs=60))
+    for i in range(5):
+        cb.record_failure(f"p{i}", "m", cooldown_secs=60)
+
+    queries = []
+    original = cb._db.connection
+
+    @contextmanager
+    def counting_connection():
+        with original() as conn:
+            real_execute = conn.execute
+
+            def execute(*args, **kwargs):
+                queries.append(args[0] if args else "")
+                return real_execute(*args, **kwargs)
+
+            conn.execute = execute
+            yield conn
+
+    cb._db.connection = counting_connection
+    active = cb.active_open_routes()
+    cb._db.connection = original
+
+    assert len(queries) == 1, f"expected one bulk read, got {len(queries)}: {queries}"
+    assert len(active) == 5
+    assert ("p0", "m") in active
+
+
+def test_active_open_routes_matches_is_active(tmp_breaker_path):
+    """The bulk read must agree with the per-route check it replaces."""
+    cb = CircuitBreaker(_cfg(tmp_breaker_path, consecutive_failures=1, cooldown_secs=60))
+    cb.record_failure("open-route", "m", cooldown_secs=60)
+    cb.record_failure("closed-route", "m", cooldown_secs=60)
+    # Drive one route back to closed.
+    cb.record_success("closed-route", "m")
+
+    active = cb.active_open_routes()
+    for provider in ("open-route", "closed-route"):
+        expected = cb.is_active(provider, "m")
+        assert ((provider, "m") in active) is expected
+
+
+def test_active_open_routes_excludes_expired_open_rows(tmp_breaker_path):
+    cb = CircuitBreaker(_cfg(tmp_breaker_path, consecutive_failures=1, cooldown_secs=60))
+    cb.record_failure("p", "m", cooldown_secs=1.0)
+    row = cb._read("p", "m")
+    assert row is not None
+    expired_now = float(row["opened_at"]) + 1.1
+    assert cb.active_open_routes(now=expired_now) == set()
 
 
 def test_half_open_probe_failure_reopens(tmp_breaker_path):
