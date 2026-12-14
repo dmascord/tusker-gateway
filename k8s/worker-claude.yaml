@@ -35,6 +35,11 @@ spec:
         env:
         - name: MODEL_NAME
           value: tusker-claude-worker
+        # Keep the breaker state consistent with the gateway: the worker
+        # serves the same routes through create_app() and the breaker rows
+        # live in the shared PostgreSQL state store.
+        - name: TUSKER_CIRCUIT_ENABLED
+          value: 'true'
         - name: HOME
           value: /home/tusker
         - name: PYTHONUNBUFFERED
