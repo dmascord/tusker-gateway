@@ -9,6 +9,7 @@ import logging
 import re
 
 import tempfile
+import time
 from types import SimpleNamespace
 from unittest.mock import ANY, AsyncMock, MagicMock, call, patch
 
@@ -1119,6 +1120,302 @@ async def test_pool_stops_dispatching_when_aggregate_budget_is_spent():
     # candidates to the request deadline.
     assert excinfo.value.code == "aggregate_attempt_budget"
     assert pool_manager.select.call_count < 6
+
+
+@pytest.mark.asyncio
+async def test_stream_defers_breaker_success_until_terminal(tmp_path):
+    """A streaming attempt must not be recorded successful at header time.
+
+    The upstream call returns as soon as the headers arrive; the body is
+    consumed later and may still fail. Recording success there marked a
+    route healthy on bytes that later turned out to be unusable.
+    """
+    from unittest.mock import AsyncMock, MagicMock
+
+    from tusker_gateway.circuit_breaker import BreakerConfig, CircuitBreaker
+    from tusker_gateway.endpoints import _call_with_pool_fallback
+
+    pool_manager = MagicMock()
+    pool_manager.fallback_pools.return_value = ()
+    pool_manager.select.return_value = ("alibaba", "stream-model")
+
+    async def upstream_stream(*args, **kwargs):
+        yield (
+            b'data: {"choices":[{"delta":{"content":"hi"},'
+            b'"index":0}]}\n\n'
+        )
+
+    upstream = MagicMock()
+    upstream.chat = AsyncMock(return_value=upstream_stream())
+
+    breaker = CircuitBreaker(BreakerConfig(
+        enabled=True, path=str(tmp_path / "breaker.db")
+    ))
+    app = {"pool_manager": pool_manager, "breaker": breaker}
+    request = SimpleNamespace(app=app)
+
+    # Pre-seed a failure so the row exists and a success would be visible.
+    breaker.record_failure("alibaba", "stream-model")
+    assert breaker._read("alibaba", "stream-model")["consecutive_failures"] == 1
+
+    settlement_box: list = []
+    provider, model, result = await _call_with_pool_fallback(
+        {"pools": {}},
+        {
+            "model": "hermes-code",
+            "messages": [{"role": "user", "content": "hello"}],
+            "stream": True,
+        },
+        upstream,
+        tools=None,
+        breaker=breaker,
+        request=request,
+        settlement_out=settlement_box,
+    )
+
+    # The upstream call returned, but the body has not been consumed yet.
+    # The breaker must not have learned a success: the attempt's outcome
+    # is still unknown.
+    row = breaker._read("alibaba", "stream-model")
+    assert row["consecutive_failures"] == 1, (
+        "the breaker recorded a success at header time, before the stream "
+        "was consumed"
+    )
+
+    assert settlement_box, "a streaming attempt must hand back a settlement"
+    settlement = settlement_box[0]
+    assert settlement.pending, "the settlement must still be owed"
+
+    # Consuming the stream cleanly settles it as a success.
+    async for _chunk in result:
+        pass
+    settlement.settle_success()
+    assert not settlement.pending
+    assert breaker._read("alibaba", "stream-model")["consecutive_failures"] == 0
+
+
+def test_stream_failure_is_attributed_to_its_own_generation(tmp_path):
+    """A stream failure must not reopen a newer breaker generation.
+
+    The route was re-probed and recovered after the failing stream's
+    attempt was admitted. The late failure belongs to the older
+    generation and must be ignored, not applied to the healthy route.
+    """
+    from tusker_gateway.circuit_breaker import (
+        BreakerConfig,
+        BreakerPolicy,
+        BreakerState,
+        CircuitBreaker,
+    )
+
+    breaker = CircuitBreaker(BreakerConfig(
+        enabled=True, path=str(tmp_path / "breaker.db"),
+        policy=BreakerPolicy(consecutive_failures=1, cooldown_secs=0.01),
+    ))
+    breaker.record_failure("p", "m")
+    time.sleep(0.05)
+
+    stale_probe = breaker.check("p", "m")
+    assert stale_probe.allowed and stale_probe.state == BreakerState.HALF_OPEN
+
+    # Meanwhile the route is re-probed under a NEW generation and recovers.
+    breaker.record_failure(
+        "p", "m", probe=True, half_open_epoch=stale_probe.half_open_epoch
+    )
+    time.sleep(0.05)
+    fresh_probe = breaker.check("p", "m", allow_open_probe=True)
+    assert fresh_probe.allowed
+    assert fresh_probe.half_open_epoch != stale_probe.half_open_epoch
+    breaker.record_success(
+        "p", "m", probe=True, half_open_epoch=fresh_probe.half_open_epoch
+    )
+    assert breaker._read("p", "m")["state"] == BreakerState.CLOSED.value
+
+    # The old generation's stream failure arrives late, through the
+    # settlement path the streaming code uses. It must be ignored: the route
+    # is healthy under the current generation.
+    from tusker_gateway.endpoints import _BreakerSettlement
+
+    stale = _BreakerSettlement(
+        breaker, "p", "m",
+        probe=True, half_open_epoch=stale_probe.half_open_epoch,
+    )
+    stale.settle_failure(cooldown_secs=3600.0)
+    row = breaker._read("p", "m")
+    assert row["state"] == BreakerState.CLOSED.value, (
+        "a stale stream failure reopened a healthy route"
+    )
+    assert breaker.check("p", "m").allowed
+
+
+def test_ordinary_stream_error_records_failure_not_success(tmp_path):
+    """A non-probe stream that errors must be recorded as a failure.
+
+    The success is only recorded at the terminal event, so a stream that
+    fails must never leave the route looking healthy.
+    """
+    from unittest.mock import AsyncMock, MagicMock
+
+    from tusker_gateway.circuit_breaker import (
+        BreakerConfig,
+        BreakerPolicy,
+        BreakerState,
+        CircuitBreaker,
+    )
+    from tusker_gateway.endpoints import _BreakerSettlement
+
+    breaker = CircuitBreaker(BreakerConfig(
+        enabled=True, path=str(tmp_path / "breaker.db"),
+        policy=BreakerPolicy(consecutive_failures=1, cooldown_secs=60),
+    ))
+    settlement = _BreakerSettlement(
+        breaker, "p", "m", probe=False, half_open_epoch=None
+    )
+
+    settlement.settle_failure(cooldown_secs=3600.0)
+
+    row = breaker._read("p", "m")
+    assert row is not None
+    assert row["state"] == BreakerState.OPEN.value
+    assert row["consecutive_failures"] == 1
+    assert row["cooldown_secs"] == 3600.0
+    assert not breaker.check("p", "m").allowed
+
+
+@pytest.mark.asyncio
+async def test_stream_error_never_records_a_breaker_success(tmp_path):
+    """End to end: a stream that fails must not leave the route healthy.
+
+    The upstream call returns at header time; the body is consumed later
+    and fails. Before the settlement change the helper recorded a success
+    as soon as the headers arrived, so the breaker learned the route was
+    healthy from a stream that then failed.
+    """
+    import aiohttp
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from tusker_gateway.circuit_breaker import (
+        BreakerConfig,
+        BreakerPolicy,
+        BreakerState,
+        CircuitBreaker,
+    )
+    from tusker_gateway.app import create_app
+
+    os.environ["API_KEYS"] = "sk-stream-settle-test"
+    os.environ["TUSKER_RATELIMIT_ENABLED"] = "false"
+    os.environ["TUSKER_BUDGETS_ENABLED"] = "false"
+    os.environ["TUSKER_SSE_HEARTBEAT_SECS"] = "0.05"
+
+    app = create_app()
+    app.on_startup.clear()
+    app["config"] = dict(app["config"])
+    app["config"]["api_keys"] = ["sk-stream-settle-test"]
+    app["http_session"] = aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=10)
+    )
+
+    breaker = CircuitBreaker(BreakerConfig(
+        enabled=True, path=str(tmp_path / "breaker.db"),
+        policy=BreakerPolicy(consecutive_failures=1, cooldown_secs=60),
+    ))
+    app["breaker"] = breaker
+
+    class _FailingStream:
+        def __init__(self):
+            self.sent = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self.sent:
+                raise RuntimeError("upstream stream exploded")
+            self.sent = True
+            return (
+                b'data: {"choices":[{"delta":{"content":"hi"},'
+                b'"index":0}]}\n\n'
+            )
+
+    # Record the breaker's call sequence: a stream that fails must produce
+    # exactly one failure and no success. The old code recorded a success
+    # when the headers arrived, before the body failed.
+    breaker_calls: list[str] = []
+    _orig_success = breaker.record_success
+    _orig_failure = breaker.record_failure
+
+    def _record_success(*args, **kwargs):
+        breaker_calls.append("success")
+        return _orig_success(*args, **kwargs)
+
+    def _record_failure(*args, **kwargs):
+        breaker_calls.append("failure")
+        return _orig_failure(*args, **kwargs)
+
+    breaker.record_success = _record_success
+    breaker.record_failure = _record_failure
+
+    pool_manager = MagicMock()
+    pool_manager.fallback_pools.return_value = ()
+
+    def _select(_pool_name, **kwargs):
+        # Honor exclusions: the pre-visible fallback excludes the route that
+        # just failed, so a mock that always returns it would loop until the
+        # attempt budget expires.
+        excluded = kwargs.get("excluded") or set()
+        if ("alibaba", "stream-model") in excluded:
+            return None
+        return ("alibaba", "stream-model")
+
+    pool_manager.select.side_effect = _select
+    app["pool_manager"] = pool_manager
+
+    upstream = MagicMock()
+    upstream.chat = AsyncMock(return_value=_FailingStream())
+
+    client = TestClient(TestServer(app))
+    await client.start_server()
+    try:
+        # The handler builds its own PassthroughClient, so patch the class
+        # to hand it the mock upstream.
+        with patch(
+            "tusker_gateway.endpoints.PassthroughClient",
+            return_value=upstream,
+        ):
+            response = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "hermes-code",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "stream": True,
+                },
+                headers={"Authorization": "Bearer sk-stream-settle-test"},
+            )
+            # The upstream stream dies mid-response, so the client may see a
+            # truncated body. The assertion is about the breaker, not the
+            # HTTP framing.
+            try:
+                await response.read()
+            except Exception:
+                pass
+    finally:
+        await client.close()
+        await app["http_session"].close()
+
+    row = breaker._read("alibaba", "stream-model")
+    assert row is not None, "the failing stream must be recorded by the breaker"
+    assert row["consecutive_failures"] >= 1, (
+        "the breaker never saw the stream failure"
+    )
+    assert row["state"] == BreakerState.OPEN.value, (
+        "a failed stream left the route looking healthy"
+    )
+    # The attempt must be settled exactly once, as a failure. A success
+    # recorded when the headers arrived would have marked the route healthy
+    # from a stream that then failed.
+    assert breaker_calls == ["failure"], (
+        f"expected exactly one failure, got {breaker_calls}"
+    )
 
 
 def test_unset_aggregate_budget_leaves_behaviour_unchanged():

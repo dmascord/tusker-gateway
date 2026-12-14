@@ -29,7 +29,7 @@ from aiohttp import web
 
 from tusker_gateway import translators
 from tusker_gateway.budget import BudgetTracker
-from tusker_gateway.circuit_breaker import CircuitBreaker, BreakerDecision
+from tusker_gateway.circuit_breaker import CircuitBreaker, BreakerDecision, BreakerState
 from tusker_gateway.cooldown import cooldown_gate_error
 from tusker_gateway.config import provider_route_is_disabled
 from tusker_gateway.context_advisory import context_advisory_headers
@@ -41,10 +41,12 @@ from tusker_gateway.errors import (
     RateLimitError,
 )
 from tusker_gateway.endpoints import (
+    _BreakerSettlement,
     _PreparedStream,
     _build_extra_body,
     _close_async_iterator,
     _complete_chat_result_stream,
+    _cooldown_for_exc,
     _is_loopback_qualification_probe,
     _json_request_body,
     _normalize_stream,
@@ -342,6 +344,7 @@ async def _call_with_pool_fallback_anthropic(
     breaker: CircuitBreaker | None = None,
     request: web.Request | None = None,
     conversation_id: str | None = None,
+    settlement_out: list[_BreakerSettlement] | None = None,
 ) -> tuple[str, str, Any]:
     """Dispatch OpenAI-format body through pool fallback.
 
@@ -390,6 +393,7 @@ async def _call_with_pool_fallback_anthropic(
             selected = await asyncio.to_thread(
                 pool_mgr.select, active_pool, **select_kwargs
             )
+            decision = None
             if breaker is not None and selected is not None:
                 while selected is not None:
                     decision = await asyncio.to_thread(
@@ -474,7 +478,17 @@ async def _call_with_pool_fallback_anthropic(
                     tool_choice=body.get("tool_choice"),
                 )
                 if breaker is not None:
-                    await asyncio.to_thread(breaker.record_success, prov, mdl)
+                    if body.get("stream") and settlement_out is not None:
+                        settlement_out[:] = [
+                            _BreakerSettlement(
+                                breaker, prov, mdl,
+                                probe=decision.state == BreakerState.HALF_OPEN
+                                if decision else False,
+                                half_open_epoch=decision.half_open_epoch if decision else None,
+                            )
+                        ]
+                    else:
+                        await asyncio.to_thread(breaker.record_success, prov, mdl)
                 if body.get("stream"):
                     if isinstance(result, dict):
                         # Restore sealed secrets before re-encoding so tool-call
@@ -583,9 +597,19 @@ async def _call_with_pool_fallback_anthropic(
                 tool_choice=body.get("tool_choice"),
             )
             if breaker is not None:
-                await asyncio.to_thread(
-                    breaker.record_success, route.provider, route.model
-                )
+                if body.get("stream") and settlement_out is not None:
+                    settlement_out[:] = [
+                        _BreakerSettlement(
+                            breaker, route.provider, route.model,
+                            probe=decision.state == BreakerState.HALF_OPEN
+                            if decision else False,
+                            half_open_epoch=decision.half_open_epoch if decision else None,
+                        )
+                    ]
+                else:
+                    await asyncio.to_thread(
+                        breaker.record_success, route.provider, route.model
+                    )
             if body.get("stream"):
                 if isinstance(result, dict):
                     result = _complete_chat_result_stream(result)
@@ -860,10 +884,13 @@ async def anthropic_messages_handler(request: web.Request) -> web.Response | web
                 await asyncio.sleep(0)
 
             # Dispatch to backend.
+            settlement_box: list[_BreakerSettlement] = []
             provider, target_model, result = await _call_with_pool_fallback_anthropic(
                 config, openai_body, client, tools, breaker=breaker, request=request,
                 conversation_id=conversation_id,
+                settlement_out=settlement_box if body.get("stream") else None,
             )
+            settlement = settlement_box[0] if settlement_box else None
             logger.debug("selected %s/%s for anthropic model=%s", provider, target_model, original_model)
             set_access_log_context(
                 request,
@@ -895,10 +922,14 @@ async def anthropic_messages_handler(request: web.Request) -> web.Response | web
                 try:
                     async for chunk in result:
                         await stream_resp.write(chunk)
+                    if settlement is not None:
+                        settlement.settle_success()
                 except (ConnectionResetError, ConnectionError, BrokenPipeError) as exc:
                     stream_ok = False
                     status = "client_disconnected"
                     request["_stream_error"] = status
+                    if settlement is not None:
+                        settlement.settle_cancelled()
                     logger.info(
                         "anthropic stream client disconnected provider=%s model=%s err=%s",
                         provider, target_model, exc,
@@ -910,6 +941,8 @@ async def anthropic_messages_handler(request: web.Request) -> web.Response | web
                     stream_ok = False
                     status = "stream_cancelled"
                     request["_stream_error"] = status
+                    if settlement is not None and settlement.pending:
+                        settlement.settle_cancelled()
                     if budget_recorded and budget is not None and api_key:
                         await asyncio.to_thread(budget.refund, api_key, pool_name, budget_charged)
                         budget_recorded = False
@@ -918,6 +951,8 @@ async def anthropic_messages_handler(request: web.Request) -> web.Response | web
                     stream_ok = False
                     status = "upstream_stream_error"
                     request["_stream_error"] = status
+                    if settlement is not None and settlement.pending:
+                        settlement.settle_failure(cooldown_secs=_cooldown_for_exc(exc))
                     logger.warning(
                         "anthropic stream pump failed provider=%s model=%s err=%s",
                         provider, target_model, exc,
@@ -927,6 +962,8 @@ async def anthropic_messages_handler(request: web.Request) -> web.Response | web
                         await asyncio.to_thread(budget.refund, api_key, pool_name, budget_charged)
                         budget_recorded = False
                 finally:
+                    if settlement is not None and settlement.pending:
+                        settlement.settle_cancelled()
                     await _close_async_iterator(result)
                     await _stop_stream_heartbeat()
                 status = "ok" if stream_ok else status
