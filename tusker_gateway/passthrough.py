@@ -227,6 +227,22 @@ def _strip_apim_luna_temperature(body: dict[str, Any], provider: str) -> None:
         body.pop("temperature", None)
 
 
+def _normalize_meta_tool_choice(body: dict[str, Any], provider: str) -> None:
+    """Normalize Meta's unsupported ``tool_choice`` values to ``auto``.
+
+    Meta's Model API only accepts ``tool_choice: "auto"``; it rejects
+    ``"none"``, ``"required"``, and named function choices with HTTP 400
+    ("only `auto` is supported for `tool_choice`"). The gateway forwards
+    ``tool_choice`` as-is, so downgrade Meta's unsupported choices rather
+    than letting upstream reject every tool-bearing request.
+    """
+    if provider.lower() != "meta":
+        return
+    choice = body.get("tool_choice")
+    if choice is not None and choice != "auto":
+        body["tool_choice"] = "auto"
+
+
 def _sanitize_opencode_session_id(value: Any) -> str | None:
     """Return a safe, bounded OpenCode session header value."""
     if not isinstance(value, str):
@@ -3527,6 +3543,7 @@ class PassthroughClient:
         _adapt_apim_tool_reasoning(body, provider)
         _rename_max_tokens_for_provider(body, provider)
         _strip_apim_luna_temperature(body, provider)
+        _normalize_meta_tool_choice(body, provider)
         return headers, body
 
     async def _chat_codex(
