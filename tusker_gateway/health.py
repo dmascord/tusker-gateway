@@ -157,6 +157,15 @@ def _provider_health_breakdown(
         credentials = _credential_pool_sizes(request, cfg)
         breaker = request.app.get("breaker")
         tracker = global_tracker()
+        # One bulk read of the open-breaker routes instead of one query per
+        # configured model: this handler runs on the liveness path, where a
+        # per-route round-trip made /health far slower than /ready and
+        # pushed it past the kubelet probe timeout.
+        active_breaker_routes: set[tuple[str, str]] = set()
+        if breaker is not None and hasattr(breaker, "active_open_routes"):
+            active_breaker_routes = {
+                (_normalise_provider_name(p), m) for p, m in breaker.active_open_routes()
+            }
         for pool_name, specs in model_map.items():
             pool = getattr(manager, "pools", {}).get(pool_name)
             catalog_unavailable = (
@@ -173,11 +182,7 @@ def _provider_health_breakdown(
                 if (
                     is_permanently_failed(provider, model)
                     or tracker.is_cooldown(provider, model)
-                    or (
-                        breaker is not None
-                        and hasattr(breaker, "is_active")
-                        and breaker.is_active(provider, model)
-                    )
+                    or (provider, model) in active_breaker_routes
                 ):
                     continue
                 if not is_general_chat_model(provider, model):
@@ -209,11 +214,7 @@ def _provider_health_breakdown(
                 str(row.get("state", "")).upper() == "OPEN"
                 and provider
                 and model
-                and (
-                    breaker.is_active(provider, model)
-                    if breaker is not None and hasattr(breaker, "is_active")
-                    else True
-                )
+                and (provider, model) in active_breaker_routes
             ):
                 breaker_open.setdefault(provider, []).append(model)
     except Exception:

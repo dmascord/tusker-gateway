@@ -721,6 +721,35 @@ class CircuitBreaker:
                 (provider, model, BreakerState.HALF_OPEN.value),
             )
 
+    @_advisory_on_store_fault(set())
+    def active_open_routes(self, *, now: float | None = None) -> set[tuple[str, str]]:
+        """Return every route currently inside an OPEN quarantine window.
+
+        One bulk read instead of one per route: the health view checks every
+        configured model, and a per-route query on the liveness path made
+        ``/health`` two orders of magnitude slower than ``/ready`` and pushed
+        it past the kubelet's probe timeout.
+        """
+        if not self._config.enabled:
+            return set()
+        assert self._db is not None
+        current = now if now is not None else time.time()
+        with self._db.connection() as conn:
+            rows = conn.execute(
+                "SELECT provider, model, opened_at, cooldown_secs FROM breakers "
+                "WHERE state = ?",
+                (BreakerState.OPEN.value,),
+            ).fetchall()
+        active: set[tuple[str, str]] = set()
+        for provider, model, opened_at, cooldown_secs in rows:
+            if opened_at is None:
+                continue
+            policy = self._policy_for(provider)
+            cooldown = cooldown_secs or policy.cooldown_secs
+            if current - float(opened_at) < float(cooldown):
+                active.add((provider, model))
+        return active
+
     @_advisory_on_store_fault(False)
     def is_active(self, provider: str, model: str, *, now: float | None = None) -> bool:
         """Return whether the route is still inside an OPEN quarantine window.
