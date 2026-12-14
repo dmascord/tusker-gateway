@@ -230,6 +230,111 @@ async def test_meta_tool_choice_uses_auto_only():
 
 
 @pytest.mark.asyncio
+async def test_commandcode_meta_tool_choice_uses_auto_only():
+    """Command Code's Meta routes reject required and named tool choices."""
+    client = _make_client({"commandcode": "commandcode-test-key"})
+    endpoint = {
+        "base_url": "https://api.commandcode.ai/provider/v1",
+        "chat_path": "/chat/completions",
+        "auth_type": "bearer",
+    }
+    tool = {"type": "function", "function": {"name": "probe", "parameters": {}}}
+    try:
+        for choice in ("required", {"type": "function", "function": {"name": "probe"}}):
+            _headers, body = await client._build_request(  # noqa: SLF001
+                provider="commandcode",
+                model="meta/muse-ember-1.1:free",
+                messages=[{"role": "user", "content": "hi"}],
+                stream=True,
+                api_key=None,
+                tools=[tool],
+                tool_choice=choice,
+                extra_headers=None,
+                extra_body=None,
+                endpoint=endpoint,
+            )
+            assert body["tool_choice"] == "auto"
+            assert body["tools"][0]["function"]["name"] == "probe"
+
+        _headers, body = await client._build_request(  # noqa: SLF001
+            provider="commandcode",
+            model="meta/muse-ember-1.1:free",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            api_key=None,
+            tools=[tool],
+            tool_choice="none",
+            extra_headers=None,
+            extra_body=None,
+            endpoint=endpoint,
+        )
+        assert "tools" not in body
+        assert "tool_choice" not in body
+
+        _headers, body = await client._build_request(  # noqa: SLF001
+            provider="commandcode",
+            model="meta/muse-ember-1.1:free",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            api_key=None,
+            tools=[tool],
+            tool_choice="auto",
+            extra_headers=None,
+            extra_body=None,
+            endpoint=endpoint,
+        )
+        assert body["tool_choice"] == "auto"
+        assert body["tools"][0]["function"]["name"] == "probe"
+    finally:
+        await client._http.close()  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_opencode_go_meta_tool_choice_uses_auto_only():
+    """OpenCode Go proxies Muse slugs to Meta, which rejects required/named."""
+    client = _make_client({"opencode-go": "opencode-go-test-key"})
+    endpoint = {
+        "base_url": "https://opencode.ai/inference/go",
+        "chat_path": "/openai/v1/chat/completions",
+        "auth_type": "bearer",
+    }
+    tool = {"type": "function", "function": {"name": "probe", "parameters": {}}}
+    try:
+        for choice in ("required", {"type": "function", "function": {"name": "probe"}}):
+            _headers, body = await client._build_request(  # noqa: SLF001
+                provider="opencode-go",
+                model="muse-ember-1.1-free",
+                messages=[{"role": "user", "content": "hi"}],
+                stream=True,
+                api_key=None,
+                tools=[tool],
+                tool_choice=choice,
+                extra_headers=None,
+                extra_body=None,
+                endpoint=endpoint,
+            )
+            assert body["tool_choice"] == "auto"
+            assert body["tools"][0]["function"]["name"] == "probe"
+
+        _headers, body = await client._build_request(  # noqa: SLF001
+            provider="opencode-go",
+            model="muse-ember-1.1-free",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            api_key=None,
+            tools=[tool],
+            tool_choice="none",
+            extra_headers=None,
+            extra_body=None,
+            endpoint=endpoint,
+        )
+        assert "tools" not in body
+        assert "tool_choice" not in body
+    finally:
+        await client._http.close()  # noqa: SLF001
+
+
+@pytest.mark.asyncio
 async def test_provider_api_key_fallback_to_config():
     client = _make_client({"openai": "sk-config-key"})
     try:
