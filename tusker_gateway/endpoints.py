@@ -4511,7 +4511,9 @@ def _select_cache_route_target(
                 f"model is not trusted for high-impact tools: {route.provider}/{route.model}",
                 code="high_impact_model_not_trusted",
             )
-        if breaker is not None and not breaker.check(route.provider, route.model).allowed:
+        if breaker is not None and not breaker.is_available_for_readonly_use(
+            route.provider, route.model
+        ):
             return None
         return route.provider, route.model
     if route.kind not in {"pool", "code"}:
@@ -4550,7 +4552,9 @@ def _select_cache_route_target(
         selected = pool_manager.select(pool_name, **select_kwargs)
         if selected is None:
             return None
-        if breaker is None or breaker.check(selected[0], selected[1]).allowed:
+        if breaker is None or breaker.is_available_for_readonly_use(
+            selected[0], selected[1]
+        ):
             return selected
         excluded.add(selected)
 
@@ -5729,8 +5733,7 @@ async def _call_with_pool_fallback(
                 **_protocol_attempt_diagnostics(config, provider, model),
             )
         decision = (
-            await asyncio.to_thread(
-                breaker.check,
+            breaker.check_and_release_on_cancel(
                 provider,
                 model,
                 allow_open_probe=_allows_qualification_breaker_probe(request),
@@ -6221,12 +6224,15 @@ async def _call_with_pool_fallback(
             raise _terminal_error()
         decision = BreakerDecision(allowed=True, state=None)
         if breaker is not None:
-            decision = await asyncio.to_thread(
-                breaker.check,
-                selected[0],
-                selected[1],
-                allow_open_probe=_allows_qualification_breaker_probe(request),
-            )
+            try:
+                decision = breaker.check_and_release_on_cancel(
+                    selected[0],
+                    selected[1],
+                    allow_open_probe=_allows_qualification_breaker_probe(request),
+                )
+            except asyncio.CancelledError:
+                breaker.release_probe(selected[0], selected[1])
+                raise
             if not decision.allowed:
                 excluded.add(selected)
                 continue

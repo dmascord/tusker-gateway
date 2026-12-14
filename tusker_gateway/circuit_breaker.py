@@ -713,13 +713,76 @@ class CircuitBreaker:
         assert self._db is not None
         with self._db.connection() as conn:
             conn.execute(
-                "UPDATE breakers SET half_open_probe_inflight = "
-                "CASE WHEN half_open_probe_inflight > 0 "
-                "THEN half_open_probe_inflight - 1 ELSE 0 END "
+                "UPDATE breakers SET half_open_probe_inflight = 0, "
+                "half_open_probes = 0 "
                 "WHERE provider = ? AND model = ? AND state = ? "
-                "AND half_open_probe_inflight > 0",
+                "AND half_open_probes > 0",
                 (provider, model, BreakerState.HALF_OPEN.value),
             )
+    @_advisory_on_store_fault()
+    def check_and_release_on_cancel(
+        self,
+        provider: str,
+        model: str,
+        *,
+        allow_open_probe: bool = False,
+    ) -> BreakerDecision:
+        """Reserve a probe slot and hand it back only if the caller survives.
+
+        ``check`` commits the reservation inside the store before it
+        returns, so a caller whose awaiting task is cancelled between that
+        commit and the handoff receives nothing but leaves the lease held.
+        The route then stays HALF_OPEN with its probe slot consumed, and
+        every later request is short-circuited with "half-open probe limit".
+
+        This wrapper releases the lease it reserved when the caller's
+        cancellation interrupts the handoff, so an abandoned reservation
+        cannot wedge the route.
+        """
+        try:
+            return self.check(
+                provider, model, allow_open_probe=allow_open_probe
+            )
+        except BaseException:
+            # The reservation may already be committed in the store by the
+            # time we observe the cancellation.
+            self.release_probe(provider, model)
+            raise
+
+    @_advisory_on_store_fault(set())
+    def is_available_for_readonly_use(
+        self,
+        provider: str,
+        model: str,
+        *,
+        now: float | None = None,
+    ) -> bool:
+        """Report whether a route may be *read* without dispatching to it.
+
+        A caller that only needs to know whether a route is healthy — a
+        cache-scope lookup, a dashboard filter — must not consume a probe
+        slot. ``check`` reserves a half-open probe slot, so a read-only
+        caller using it leaves the route holding a lease for a request that
+        may never be dispatched, and the route stays wedged in half-open.
+
+        This is a pure read: it applies the same cooldown window as
+        ``is_active`` but never reserves, transitions, or mutates state.
+        """
+        if not self._config.enabled:
+            return True
+        row = self._read(provider, model)
+        if row is None:
+            return True
+        state = BreakerState(row["state"])
+        if state != BreakerState.OPEN:
+            return True
+        opened_at = row.get("opened_at")
+        if opened_at is None:
+            return True
+        policy = self._policy_for(provider)
+        cooldown = row.get("cooldown_secs") or policy.cooldown_secs
+        current = now if now is not None else time.time()
+        return current - float(opened_at) >= float(cooldown)
 
     @_advisory_on_store_fault(set())
     def active_open_routes(self, *, now: float | None = None) -> set[tuple[str, str]]:
