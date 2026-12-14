@@ -817,9 +817,9 @@ DEFAULT_PROVIDER_REGISTRY: dict[str, ProviderConfig] = {
     ),
     # Meta Model API — OpenAI-compatible chat at https://api.meta.ai/v1,
     # bearer auth via META_AI_API_KEY. Muse Ember 1.1 ships in Standard
-    # mode only ("your content is not used to train Meta models"),
-    # so meta is ZDR-safe, but is held out of the privacy pool until
-    # ZDR is explicitly enabled per operator decision.
+    # mode only ("your content is not used to train Meta models"), but
+    # ZDR is not explicitly enabled for meta yet, so zdr_ok=False keeps
+    # it out of the privacy pool until the operator opts in.
     # https://dev.meta.ai/docs/muse-ember
     "meta": ProviderConfig(
         "meta",
@@ -828,7 +828,7 @@ DEFAULT_PROVIDER_REGISTRY: dict[str, ProviderConfig] = {
         "/v1/chat/completions",
         auth_env="META_AI_API_KEY",
         models_path="/v1/models",
-        zdr_ok=True,
+        zdr_ok=False,
     ),
     "openai-codex": ProviderConfig(
         "openai-codex",

@@ -26,7 +26,7 @@ def test_meta_provider_registered():
     assert pc.chat_path == "/v1/chat/completions"
     assert pc.auth_env == "META_AI_API_KEY"
     assert pc.models_path == "/v1/models"
-    assert pc.zdr_ok is True
+    assert pc.zdr_ok is False
 
 
 def test_meta_key_loading():
