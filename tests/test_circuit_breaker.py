@@ -1,10 +1,12 @@
 """Unit tests for the circuit breaker (Release 2)."""
 from __future__ import annotations
 
+import asyncio
 import os
 import time
 
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import logging
 
@@ -833,3 +835,152 @@ def test_store_fault_warning_is_rate_limited(caplog, tmp_breaker_path):
 
     faults = [r for r in caplog.records if "breaker store" in r.getMessage()]
     assert len(faults) == 1
+
+
+@pytest.mark.asyncio
+async def test_pool_fallback_cancellation_releases_the_probe_lease(tmp_breaker_path):
+    """A cancelled pool attempt must not strand the probe lease it took.
+
+    ``_call_with_pool_fallback`` reserves a half-open probe slot before it
+    dispatches. If the request task is cancelled while the attempt is in
+    flight, the reservation is already committed in the store, and the
+    route stays HALF_OPEN with its probe slot consumed - every later
+    request is short-circuited with "half-open probe limit" until a process
+    restart runs the startup recovery.
+    """
+    from unittest.mock import AsyncMock, MagicMock
+
+    from tusker_gateway.endpoints import _call_with_pool_fallback
+
+    cb = CircuitBreaker(_cfg(tmp_breaker_path))
+    cb.record_failure("alibaba", "stream-model")
+    time.sleep(0.05)
+
+    pool_manager = MagicMock()
+    pool_manager.fallback_pools.return_value = ()
+    pool_manager.select.return_value = ("alibaba", "stream-model")
+
+    upstream = MagicMock()
+    started = asyncio.Event()
+
+    async def _never_returns(*args, **kwargs):
+        started.set()
+        await asyncio.sleep(3600)
+
+    upstream.chat = _never_returns
+
+    task = asyncio.create_task(
+        _call_with_pool_fallback(
+            {"pools": {}},
+            {
+                "model": "hermes-code",
+                "messages": [{"role": "user", "content": "hello"}],
+                "stream": True,
+            },
+            upstream,
+            breaker=cb,
+            request=SimpleNamespace(app={"pool_manager": pool_manager}),
+        )
+    )
+    await asyncio.wait_for(started.wait(), timeout=5)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    row = cb._read("alibaba", "stream-model")
+    assert row is not None
+    assert row["half_open_probe_inflight"] == 0, (
+        "the cancelled attempt left a probe lease behind: "
+        f"inflight={row['half_open_probe_inflight']} state={row['state']}"
+    )
+    assert row["half_open_probes"] == 0, (
+        "the cancelled attempt consumed the route's probe slot: "
+        f"probes={row['half_open_probes']}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_direct_route_reservation_survives_a_cancelled_dispatch(tmp_breaker_path):
+    """The direct-route reservation happens outside the cancellable block.
+
+    ``_call_with_pool_fallback`` reserves the probe slot for an explicit
+    ``provider/model`` route *before* it enters the block that catches
+    ``asyncio.CancelledError`` and releases the lease. A request cancelled
+    in that window leaves the route HALF_OPEN with its probe slot
+    consumed, and every later request is short-circuited with
+    "half-open probe limit".
+    """
+    from unittest.mock import AsyncMock, MagicMock
+
+    from tusker_gateway.endpoints import _call_with_pool_fallback
+
+    cb = CircuitBreaker(_cfg(tmp_breaker_path))
+    cb.record_failure("alibaba", "stream-model")
+    time.sleep(0.05)
+
+    upstream = MagicMock()
+    upstream.chat = AsyncMock(side_effect=asyncio.CancelledError())
+
+    with pytest.raises(asyncio.CancelledError):
+        await _call_with_pool_fallback(
+            {"pools": {}},
+            {
+                "model": "alibaba/stream-model",
+                "messages": [{"role": "user", "content": "hello"}],
+                "stream": True,
+            },
+            upstream,
+            breaker=cb,
+        )
+
+    row = cb._read("alibaba", "stream-model")
+    assert row is not None
+    assert row["half_open_probe_inflight"] == 0, (
+        "the cancelled direct-route dispatch left a probe lease behind: "
+        f"inflight={row['half_open_probe_inflight']} state={row['state']}"
+    )
+
+
+def test_cache_scope_lookup_must_not_consume_a_probe_slot(tmp_breaker_path):
+    """A read-only scope lookup must not take a probe lease.
+
+    ``_select_cache_route_target`` resolves the route a semantic-cache
+    namespace is keyed on. That lookup may never dispatch to the route, so
+    reserving a half-open probe slot for it leaves the route holding a
+    lease for a request that never happens - and the route stays wedged in
+    half-open with its probe slot consumed.
+    """
+    from unittest.mock import MagicMock
+
+    from tusker_gateway.endpoints import _select_cache_route_target
+
+    cb = CircuitBreaker(_cfg(tmp_breaker_path, consecutive_failures=1, cooldown_secs=0.05))
+    cb.record_failure("alibaba", "stream-model")
+    # Let the cooldown expire so the next check admits a half-open probe
+    # and reserves a lease for it.
+    time.sleep(0.15)
+
+    pool_manager = MagicMock()
+    pool_manager.select.return_value = ("alibaba", "stream-model")
+    request = MagicMock()
+    request.app = {"pool_manager": pool_manager}
+
+    target = _select_cache_route_target(
+        {"pools": {}},
+        {"model": "hermes-code", "messages": [{"role": "user", "content": "hi"}]},
+        request,
+        cb,
+    )
+
+    assert target == ("alibaba", "stream-model")
+
+    row = cb._read("alibaba", "stream-model")
+    assert row is not None
+    assert row["half_open_probe_inflight"] == 0, (
+        "the read-only scope lookup took a probe lease: "
+        f"inflight={row['half_open_probe_inflight']}"
+    )
+    assert row["half_open_probes"] == 0, (
+        "the read-only scope lookup consumed a probe slot: "
+        f"probes={row['half_open_probes']}"
+    )

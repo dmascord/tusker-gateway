@@ -702,11 +702,12 @@ class CircuitBreaker:
 
     @_advisory_on_store_fault()
     def release_probe(self, provider: str, model: str) -> None:
-        """Mark the in-flight half-open probe as completed (success OR failure).
+        """Release an admitted probe lease without judging the route.
 
-        The caller is responsible for calling record_success/record_failure
-        to actually update the state — this method only clears the
-        in-flight flag so the next caller can probe.
+        Clears both the in-flight lease and the probe slot, so a route
+        whose probe was abandoned (the request was cancelled, or the
+        attempt never completed) can admit a fresh probe instead of
+        staying wedged in half-open with its slot consumed.
         """
         if not self._config.enabled:
             return
@@ -727,17 +728,20 @@ class CircuitBreaker:
         *,
         allow_open_probe: bool = False,
     ) -> BreakerDecision:
-        """Reserve a probe slot and hand it back only if the caller survives.
+        """Reserve a probe slot, releasing it if the reservation fails.
 
-        ``check`` commits the reservation inside the store before it
-        returns, so a caller whose awaiting task is cancelled between that
-        commit and the handoff receives nothing but leaves the lease held.
-        The route then stays HALF_OPEN with its probe slot consumed, and
-        every later request is short-circuited with "half-open probe limit".
+        This is a synchronous call with no await inside it, so an asyncio
+        task cancellation cannot interrupt the handoff between the store
+        commit and the return: the caller either receives the decision or
+        observes the exception here. The release below therefore covers
+        the case where ``check`` itself raises *after* the reservation was
+        committed in the store (a store fault between the two statements),
+        not a cancelled await.
 
-        This wrapper releases the lease it reserved when the caller's
-        cancellation interrupts the handoff, so an abandoned reservation
-        cannot wedge the route.
+        The cancellation path for a dispatched attempt is handled by the
+        ``except asyncio.CancelledError`` blocks in
+        ``_call_with_pool_fallback``, which release the lease the attempt
+        reserved.
         """
         try:
             return self.check(

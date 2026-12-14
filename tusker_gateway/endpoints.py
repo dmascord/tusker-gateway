@@ -6224,6 +6224,10 @@ async def _call_with_pool_fallback(
             raise _terminal_error()
         decision = BreakerDecision(allowed=True, state=None)
         if breaker is not None:
+            # The reservation is a synchronous call, so a cancellation can
+            # only arrive as an exception raised here - never as a
+            # cancellation of a pending await. If the reservation itself
+            # failed after the store committed it, release the lease.
             try:
                 decision = breaker.check_and_release_on_cancel(
                     selected[0],
