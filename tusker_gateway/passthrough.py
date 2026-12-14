@@ -228,18 +228,20 @@ def _strip_apim_luna_temperature(body: dict[str, Any], provider: str) -> None:
 
 
 def _normalize_meta_tool_choice(body: dict[str, Any], provider: str) -> None:
-    """Normalize Meta's unsupported ``tool_choice`` values to ``auto``.
-
-    Meta's Model API only accepts ``tool_choice: "auto"``; it rejects
-    ``"none"``, ``"required"``, and named function choices with HTTP 400
-    ("only `auto` is supported for `tool_choice`"). The gateway forwards
-    ``tool_choice`` as-is, so downgrade Meta's unsupported choices rather
-    than letting upstream reject every tool-bearing request.
-    """
+    """Adapt Meta's restricted ``tool_choice`` contract without weakening it."""
     if provider.lower() != "meta":
         return
     choice = body.get("tool_choice")
-    if choice is not None and choice != "auto":
+    if choice == "none":
+        # Meta rejects ``none``. Omitting tools preserves the client's
+        # no-tool-call request instead of allowing ``auto`` to call one.
+        body.pop("tools", None)
+        body.pop("tool_choice", None)
+    elif choice == "required" or (
+        isinstance(choice, dict) and choice.get("type") == "function"
+    ):
+        # Meta only accepts ``auto``. Endpoint-level validation still enforces
+        # required/named semantics after the upstream stream is parsed.
         body["tool_choice"] = "auto"
 
 

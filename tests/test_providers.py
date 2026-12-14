@@ -206,7 +206,11 @@ async def test_meta_tool_choice_uses_auto_only():
                 extra_body=None,
                 endpoint=endpoint,
             )
-            assert body["tool_choice"] == "auto"
+            if choice == "none":
+                assert "tools" not in body
+                assert "tool_choice" not in body
+            else:
+                assert body["tool_choice"] == "auto"
 
         _headers, body = await client._build_request(  # noqa: SLF001
             provider="meta",
