@@ -176,6 +176,7 @@ _BUILTIN_PROVIDER_CONTEXT_WINDOWS: dict[str, int] = {
     "nvidia": 128_000,
     "nebius": 128_000,
     "sber": 128_000,
+    "meta": 1_048_576,
 }
 
 _BUILTIN_MODEL_CONTEXT_WINDOWS: tuple[tuple[str, int], ...] = (
@@ -197,6 +198,7 @@ _BUILTIN_MODEL_CONTEXT_WINDOWS: tuple[tuple[str, int], ...] = (
     ("moonshot", 262_144),
     ("deepseek", 128_000),
     ("qwen", 131_072),
+    ("muse-ember", 1_048_576),
 )
 
 # The built-in model prefixes are matched on every lookup, and normalizing

@@ -587,12 +587,13 @@ free into the pool's allowlist. Discovery differs per upstream:
 | `xiaomi` | Authenticated Token Plan catalog; proven chat models only, cheap non-ZDR pools only, heavyweight entries excluded |
 | provider-native catalogs | Both catalog/model.dev prices must resolve to exactly zero; unpriced or paid models stay out of free pools |
 | `opencode-cli` | Every model in the `opencode/` namespace of the pinned CLI's `opencode models` output — the CLI's own eligibility list. The key-filtered HTTP `/zen/v1/models` catalog omits CLI-exclusive free models, so it is not used as a filter |
+| `meta` | Meta Model API catalog at `/v1/models`; no per-row pricing is published, so catalog discovery would exclude unpriced routes from cheap pools. `muse-ember-1.1` is carried as a static curated route with `input_modalities: ["text", "image"]` and a 1,048,576-token built-in window; it is in `auto_catalog_providers` so the catalog client refreshes for ZDR-gated future privacy eligibility. |
 
 Providers listed in `auto_catalog_providers` use their authenticated catalog
 as the account's allowlist rather than the zero-price test. This is the
 explicit path for Codex, Copilot, OpenCode Go, Z.AI, Synthetic, MiniMax,
-Ollama Cloud, Groq, Google, or Cerebras when their credentials provide model
-access.
+Ollama Cloud, Groq, Google, Cerebras, or Meta when their credentials provide
+model access.
 
 
 **Bare-name price fallback.** A provider catalog that omits prices for a
