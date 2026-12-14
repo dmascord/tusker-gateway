@@ -184,6 +184,52 @@ async def test_build_request_forwards_extra_body_max_tokens():
 
 
 @pytest.mark.asyncio
+async def test_meta_tool_choice_uses_auto_only():
+    """Meta rejects required/none/named choices; normalize them to auto."""
+    client = _make_client({"meta": "meta-test-key"})
+    endpoint = {
+        "base_url": "https://api.meta.ai/v1",
+        "chat_path": "/chat/completions",
+        "auth_type": "bearer",
+    }
+    try:
+        for choice in ("required", "none", {"type": "function", "function": {"name": "probe"}}):
+            _headers, body = await client._build_request(  # noqa: SLF001
+                provider="meta",
+                model="muse-ember-1.1",
+                messages=[{"role": "user", "content": "hi"}],
+                stream=True,
+                api_key=None,
+                tools=[{"type": "function", "function": {"name": "probe", "parameters": {}}}],
+                tool_choice=choice,
+                extra_headers=None,
+                extra_body=None,
+                endpoint=endpoint,
+            )
+            if choice == "none":
+                assert "tools" not in body
+                assert "tool_choice" not in body
+            else:
+                assert body["tool_choice"] == "auto"
+
+        _headers, body = await client._build_request(  # noqa: SLF001
+            provider="meta",
+            model="muse-ember-1.1",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            api_key=None,
+            tools=[{"type": "function", "function": {"name": "probe", "parameters": {}}}],
+            tool_choice="auto",
+            extra_headers=None,
+            extra_body=None,
+            endpoint=endpoint,
+        )
+        assert body["tool_choice"] == "auto"
+    finally:
+        await client._http.close()  # noqa: SLF001
+
+
+@pytest.mark.asyncio
 async def test_provider_api_key_fallback_to_config():
     client = _make_client({"openai": "sk-config-key"})
     try:

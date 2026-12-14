@@ -41,8 +41,10 @@ def test_default_code_pool_includes_current_provider_routes(monkeypatch):
         ("groq", "openai/gpt-oss-20b"),
         ("groq", "qwen/qwen3.6-27b"),
         ("arcee", "trinity-mini"),
+        ("meta", "muse-ember-1.1"),
     } <= routes
     assert "opencode-go" in pool.auto_catalog_providers
+    assert "meta" in pool.auto_catalog_providers
 
 
 def test_default_privacy_pool_has_no_manual_routes_and_requires_qualification(monkeypatch):

@@ -100,6 +100,10 @@ MODEL_SCOPED_COOLDOWN_PROVIDERS = frozenset({
                     # one model (e.g. glm-5.3-flash) must not quarantine the
                     # whole provider and block healthy siblings such as the
                     # *-free models
+    "commandcode",  # paid-credit exhaustion on one route must not hold down
+                    # Command Code's free routes (Muse Ember 1.1, Beam,
+                    # Flint, Glyph Cluster, Crux Alpha), which carry
+                    # independent per-model quotas.
 })
 # Bodies that indicate a long-lived quota / usage-limit window (hours or
 # days), not a transient rate-limit blip. Backing off 60s for these would
@@ -262,11 +266,16 @@ class CooldownTracker:
         now = time.monotonic()
         until = now + seconds
         self._cooldowns[(provider, model)] = Cooldown(until=until)
-        # OpenRouter, Gemini, Groq, and Anthropic publish model/model-class
-        # rate limits. Keep those cooldowns model-scoped; a 429 from one
-        # model must not suppress healthy siblings. An empty model is the
-        # explicit provider-wide sentinel used by the failure circuit.
-        if not model or provider.lower() not in MODEL_SCOPED_COOLDOWN_PROVIDERS:
+        # OpenRouter, Gemini, Groq, Anthropic, and Command Code publish
+        # model/model-class limits. Keep those cooldowns model-scoped: a 429
+        # from one model must not quarantine healthy siblings, so do not
+        # write a provider-wide mirror window for them. A provider-wide
+        # sentinel (``model=""``) is still honoured as an explicit statement
+        # that the whole provider is down.
+        if (
+            not model
+            or provider.lower() not in MODEL_SCOPED_COOLDOWN_PROVIDERS
+        ):
             # Keep the longest active provider-wide window. Multiple models
             # can report different Retry-After values during one outage; a
             # later, shorter response must not make the provider eligible

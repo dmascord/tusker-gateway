@@ -205,9 +205,18 @@ class PersistentCooldownStore:
         return row[0] > time.time()
 
     def hydrate_providers(self, tracker: CooldownTracker) -> int:
-        """Load active provider cooldowns into an in-memory `CooldownTracker`."""
+        """Load active provider cooldowns into an in-memory `CooldownTracker`.
+
+        Provider-wide mirror rows for a model-scoped provider are stale as
+        soon as that provider is treated per-model: hydrating them would
+        resurrect a whole-provider quarantine that the tracker no longer
+        creates, blocking healthy sibling routes (for example Command Code's
+        free Muse/Beam/Flint/Glyph/Crux routes while one paid route is in
+        cooldown). Such rows are deleted rather than restored.
+        """
         now_wall = time.time()
         loaded = 0
+        removed = 0
         with self._connect() as conn:
             for provider, until_epoch, _updated in conn.execute(
                 "SELECT provider, until_epoch, updated_at FROM provider_cooldowns"
@@ -215,9 +224,22 @@ class PersistentCooldownStore:
                 remaining = until_epoch - now_wall
                 if remaining <= 0:
                     continue
+                if provider.lower() in MODEL_SCOPED_COOLDOWN_PROVIDERS:
+                    # Stale provider-wide mirror for a model-scoped provider.
+                    conn.execute(
+                        "DELETE FROM provider_cooldowns WHERE provider = ?",
+                        (provider,),
+                    )
+                    removed += 1
+                    continue
                 tracker.cooldown(provider, "", remaining) # model='' sentinel
                 loaded += 1
-        logger.info('hydrated %d provider cooldowns from store', loaded)
+            conn.commit()
+        logger.info(
+            'hydrated %d provider cooldowns from store, removed %d stale model-scoped mirrors',
+            loaded,
+            removed,
+        )
         return loaded
 
     def is_active(self, provider: str, model: str) -> bool:
@@ -307,12 +329,23 @@ class PersistentCooldownStore:
                 remaining = until_epoch - now_wall
                 if remaining <= 0:
                     continue
+                # A model-scoped provider no longer keeps provider-wide mirror
+                # rows; hydrating one would resurrect a whole-provider
+                # quarantine for healthy sibling routes. Delete the stale row
+                # instead of restoring it.
+                if provider.lower() in MODEL_SCOPED_COOLDOWN_PROVIDERS:
+                    conn.execute(
+                        "DELETE FROM provider_cooldowns WHERE provider = ?",
+                        (provider,),
+                    )
+                    continue
                 current = tracker._provider_default.get(provider)
                 monotonic_until = time.monotonic() + remaining
                 if current is not None and current.until >= monotonic_until:
                     continue
                 tracker.cooldown(provider, "", remaining)
                 loaded += 1
+            conn.commit()
         return loaded
 
     def clear(self, provider: str, model: str) -> None:

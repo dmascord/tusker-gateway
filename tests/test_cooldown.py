@@ -488,3 +488,37 @@ def test_persisted_explicit_provider_window_is_kept(tmp_path):
 
     remaining = _stored_until(store, "provider_cooldowns", ("workers-ai",)) - _time.time()
     assert remaining > 14 * 86400
+
+
+def test_commandcode_paid_route_cooldown_does_not_quarantine_free_routes():
+    """Command Code's per-model quotas are independent; credit exhaustion on
+    one paid model must not freeze out the free Muse/Beam/Flint/Glyph/Crux
+    routes. Mirror windows are capped at the provider-wide ceiling, while
+    the exhausted route keeps its full stated window.
+    """
+    tracker = CooldownTracker()
+
+    tracker.cooldown("commandcode", "deepseek/deepseek-v4-flash", 15 * 86400)
+
+    # The exhausted route keeps its full stated window...
+    assert tracker.remaining_cooldown_seconds(
+        "commandcode", "deepseek/deepseek-v4-flash"
+    ) > 14 * 86400
+    # ...but free siblings are not held by any provider-wide mirror at all:
+    # credit exhaustion on one paid model must not freeze out the free
+    # Muse/Beam/Flint/Glyph/Crux routes.
+    assert tracker.remaining_cooldown_seconds(
+        "commandcode", "meta/muse-ember-1.1:free"
+    ) == 0
+    assert tracker.remaining_cooldown_seconds(
+        "commandcode", "reflection/beam-contributor:free"
+    ) == 0
+    assert tracker.remaining_cooldown_seconds(
+        "commandcode", "recursive/flint-v1.1:free"
+    ) == 0
+    assert tracker.remaining_cooldown_seconds(
+        "commandcode", "stealth/glyph-cluster:free"
+    ) == 0
+    assert tracker.remaining_cooldown_seconds(
+        "commandcode", "stealth/crux-alpha:free"
+    ) == 0

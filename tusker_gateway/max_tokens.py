@@ -65,6 +65,7 @@ _REASONING_SLUGS: tuple[str, ...] = (
     "ornith",  # mlx-mac/ornith-1.5:35b
     "gemma4",  # ollama-cloud/gemma4:31b
     "beam",  # ollama-cloud/beam
+    "muse-ember",  # Meta Muse Ember 1.x streams reasoning effort before the answer
 )
 
 _REASONING_RE = re.compile(
