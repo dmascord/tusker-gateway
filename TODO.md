@@ -259,6 +259,34 @@ removed afterwards): one `failure` call, route `open` with
 already above its 9749 baseline at HEAD, 10207 lines; the four other
 over-baseline files in the gate are untouched by this change).
 
+**`breakers.cooldown_secs` widened to `DOUBLE PRECISION` (2026-12-14).**
+The epoch sweep deliberately skips duration columns ("rather than a score,
+*a duration* or a token count"), so `breakers.cooldown_secs` was left as
+`REAL` (float4). At the magnitudes the breaker actually stores — an
+upstream-stated monthly reset window is ~2.6e6 s — the values stay below
+float4's exact-integer boundary (2**24), so they round-trip exactly and
+the observable drift today is sub-second. The widening is therefore
+class-elimination hardening, not a repair of observed corruption: it
+removes the whole float4 class for this duration column and makes the
+column consistent with the epoch columns.
+
+What changed in `tusker_gateway/circuit_breaker.py`: the `CREATE TABLE`
+DDL and the `ADD COLUMN` migration now declare `DOUBLE PRECISION`, and
+`_ensure_db()` widens an existing `real` column with an exact
+`USING cooldown_secs::double precision` cast.
+
+**Operational note — an in-place `ALTER` under a warm pool invalidates
+cached plans.** Applying the widening by hand while the gateway was
+running produced 7 `cached plan must not change result type` errors
+(req_326569796a16f847) in a 6-second burst: psycopg had cached prepared
+plans for the old column type, and the type change invalidated them. The
+gateway, the OpenCode worker and the Claude worker were all restarted to
+clear every pool's plan cache; 0 errors afterwards, and the production
+smoke returned HTTP 200. Any future schema change to a hot table must
+therefore be followed by a restart of every workload that shares the
+pool — or applied through the startup migration path, which runs before
+the first request instead of under live traffic.
+
 ## Postgres backup, retention and gateway HA (2026-11-25) — DONE
 
 All four items were implemented in the PR following
