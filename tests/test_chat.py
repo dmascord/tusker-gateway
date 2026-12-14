@@ -2711,7 +2711,7 @@ async def test_chat_pool_input_image_requires_image_after_breaker_skip(app, clie
     ]
     app["pool_manager"] = pool_manager
     breaker = MagicMock()
-    breaker.check.side_effect = [
+    breaker.check_and_release_on_cancel.side_effect = [
         MagicMock(allowed=False),
         MagicMock(allowed=True),
     ]
@@ -3369,7 +3369,9 @@ async def test_chat_stream_provider_setup_error_is_actionable_text_not_in_band_e
 async def test_chat_stream_circuit_open_marks_qualification_only(app, client):
     """A pre-dispatch breaker rejection must remain transient to qualification."""
     breaker = MagicMock()
-    breaker.check.return_value = SimpleNamespace(allowed=False, reason="cooldown")
+    breaker.check_and_release_on_cancel.return_value = SimpleNamespace(
+        allowed=False, reason="cooldown"
+    )
     app["breaker"] = breaker
 
     response = await client.post(
@@ -4554,3 +4556,109 @@ async def test_pool_fallback_does_not_blame_a_candidate_for_a_state_store_fault(
         "a gateway state-store fault was recorded against a healthy candidate"
     )
     assert after["state"] == "closed"
+
+
+@pytest.mark.asyncio
+async def test_client_disconnect_releases_the_probe_lease(tmp_path):
+    """A client that vanishes mid-stream must not strand a probe lease.
+
+    The breaker persists a probe lease when it admits a half-open probe.
+    If the client disconnects while the body is still streaming, the
+    handler must release that lease; otherwise the route stays half-open
+    with its probe slot consumed and every later request is
+    short-circuited with "half-open probe limit".
+    """
+    import aiohttp
+    from aiohttp.test_utils import TestClient, TestServer
+
+    from tusker_gateway.circuit_breaker import (
+        BreakerConfig,
+        BreakerPolicy,
+        CircuitBreaker,
+    )
+    from tusker_gateway.app import create_app
+
+    os.environ["API_KEYS"] = "sk-probe-lease-test"
+    os.environ["TUSKER_RATELIMIT_ENABLED"] = "false"
+    os.environ["TUSKER_BUDGETS_ENABLED"] = "false"
+    os.environ["TUSKER_SSE_HEARTBEAT_SECS"] = "0.05"
+
+    app = create_app()
+    app.on_startup.clear()
+    app["config"] = dict(app["config"])
+    app["config"]["api_keys"] = ["sk-probe-lease-test"]
+    app["http_session"] = aiohttp.ClientSession(
+        timeout=aiohttp.ClientTimeout(total=10)
+    )
+
+    breaker = CircuitBreaker(BreakerConfig(
+        enabled=True, path=str(tmp_path / "breaker.db"),
+        policy=BreakerPolicy(consecutive_failures=1, cooldown_secs=0.05),
+    ))
+    app["breaker"] = breaker
+
+    class _SlowStream:
+        """Streams one chunk, then waits long enough for the client to go."""
+
+        def __init__(self):
+            self.sent = False
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            if self.sent:
+                await asyncio.sleep(30)
+                raise StopAsyncIteration
+            self.sent = True
+            return (
+                b'data: {"choices":[{"delta":{"content":"hi"},'
+                b'"index":0}]}\n\n'
+            )
+
+    pool_manager = MagicMock()
+    pool_manager.fallback_pools.return_value = ()
+    pool_manager.select.return_value = ("alibaba", "stream-model")
+    app["pool_manager"] = pool_manager
+
+    upstream = MagicMock()
+    upstream.chat = AsyncMock(return_value=_SlowStream())
+
+    client = TestClient(TestServer(app))
+    await client.start_server()
+    try:
+        # Trip the breaker so the next request is a half-open probe that
+        # reserves a persistent lease.
+        breaker.record_failure("alibaba", "stream-model")
+        time.sleep(0.1)
+
+        with patch(
+            "tusker_gateway.endpoints.PassthroughClient",
+            return_value=upstream,
+        ):
+            response = await client.post(
+                "/v1/chat/completions",
+                json={
+                    "model": "hermes-code",
+                    "messages": [{"role": "user", "content": "hello"}],
+                    "stream": True,
+                },
+                headers={"Authorization": "Bearer sk-probe-lease-test"},
+            )
+            # The client walks away mid-stream.
+            response.close()
+            await asyncio.sleep(1.0)
+    finally:
+        await client.close()
+        await app["http_session"].close()
+
+    row = breaker._read("alibaba", "stream-model")
+    assert row is not None
+    assert row["half_open_probe_inflight"] == 0, (
+        "the disconnected client left a probe lease behind: "
+        f"inflight={row['half_open_probe_inflight']}"
+    )
+    assert row["half_open_probes"] == 0, (
+        "the disconnected client consumed the route's probe slot: "
+        f"probes={row['half_open_probes']}"
+    )
