@@ -61,6 +61,7 @@ Read in order when picking up the repo:
 | `docs/incidents/2026-11-27-mlx-mac-route-sizing.md` | MLX Mac route sizing: context admission under-count (18-28% on code/JSON), the `developer`-role 500 on Ollama, Qwen window right-sized to 128k, and Inkling 2 Mini's self-closing tool-call markup. |
 | `docs/incidents/2026-11-27-auto-discovered-model-worker-error.md` | Auto-discovered `opencode-cli` model advertised by `opencode models` but rejected at inference; worker proxy flattened 410/401 into `worker_error` so the dead route was never pruned (req_6cf0e5a0d1d0bbd7). |
 | `docs/incidents/2026-12-10-context-window-tag-and-attempt-budget.md` | Untagged `TUSKER_CONTEXT_WINDOW_OVERRIDES_JSON` keys stopped applying when the Mac re-published `model:tag`, so a 265K privacy prompt was admitted onto a 9B local route; `mlx-mac`'s 420s attempt budget equalled the whole request deadline with no aggregate cap; Codex read as unusable for 1h20m while 1453 requests had served that morning. The Codex pool now re-probes its own in-memory quarantines instead of waiting for a restart. |
+| `docs/incidents/2026-12-14-cached-plan-invalidation.md` | An in-place `ALTER TABLE breakers ... TYPE double precision` invalidated psycopg's prepared plans on live pooled connections; SQLSTATE `0A000` escaped the breaker read and two OMP turns ended with "Upstream provider error: cached plan must not change result type". State pools no longer prepare statements, breaker faults fail open, and local store faults are named as such. |
 | `TODO.md` | Active cross-session work items. |
 
 

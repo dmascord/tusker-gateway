@@ -275,17 +275,28 @@ DDL and the `ADD COLUMN` migration now declare `DOUBLE PRECISION`, and
 `_ensure_db()` widens an existing `real` column with an exact
 `USING cooldown_secs::double precision` cast.
 
-**Operational note — an in-place `ALTER` under a warm pool invalidates
+**Operational note — an in-place `ALTER` under a warm pool invalidated
 cached plans.** Applying the widening by hand while the gateway was
 running produced 7 `cached plan must not change result type` errors
-(req_326569796a16f847) in a 6-second burst: psycopg had cached prepared
-plans for the old column type, and the type change invalidated them. The
-gateway, the OpenCode worker and the Claude worker were all restarted to
-clear every pool's plan cache; 0 errors afterwards, and the production
-smoke returned HTTP 200. Any future schema change to a hot table must
-therefore be followed by a restart of every workload that shares the
-pool — or applied through the startup migration path, which runs before
-the first request instead of under live traffic.
+(req_326569796a16f847, req_b940c9e02c7a52cd) in a 6-second burst: psycopg had
+cached prepared plans for the old column type, and the type change
+invalidated them. The gateway, the OpenCode worker and the Claude worker
+were all restarted to clear every pool's plan cache; 0 errors afterwards, and
+the production smoke returned HTTP 200.
+
+**Fixed properly (2026-12-14, `docs/incidents/2026-12-14-cached-plan-invalidation.md`).**
+The restart requirement is gone: `storage._pool_for()` now passes
+`prepare_threshold=None`, so psycopg never creates server-side prepared
+statements on the state database and there is no cached plan for a
+column-type change to invalidate. The two client-visible failures are also
+addressed at their source — `CircuitBreaker` is now explicitly advisory
+(`check()` fails open, bookkeeping degrades to its default, one rate-limited
+`WARNING` per minute), and `_is_local_state_store_fault()` makes a local
+database fault report `state_store_unavailable` (HTTP 503 for non-stream)
+instead of `Upstream provider error: cached plan must not change result type`.
+The operational rule that survives: never run `ALTER TABLE ... ALTER COLUMN
+... TYPE` on a hot state table under live traffic — the DDL still takes an
+`AccessExclusiveLock` on a table the request path reads.
 
 ## Postgres backup, retention and gateway HA (2026-11-25) — DONE
 

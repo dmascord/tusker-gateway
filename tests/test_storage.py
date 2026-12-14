@@ -490,3 +490,23 @@ def test_size_guard_override_env_is_parsed(monkeypatch):
 
     monkeypatch.setenv("TUSKER_EPOCH_WIDEN_MAX_TABLE_BYTES", "not-a-number")
     assert epoch_widen_max_table_bytes() == _DEFAULT_EPOCH_WIDEN_MAX_TABLE_BYTES
+
+
+def test_state_pool_disables_server_side_prepared_statements():
+    """Pooled state connections must not reuse PostgreSQL cached plans.
+
+    2026-12-14: psycopg prepared the breaker ``SELECT`` on live connections
+    after five executions; a column-type migration on another connection
+    invalidated those plans and the next execution failed with SQLSTATE 0A000
+    ``cached plan must not change result type``, breaking client requests
+    (req_b940c9e02c7a52cd). Disabling auto-prepare removes the whole class:
+    without server-side plans there is nothing for a migration to invalidate.
+    """
+    dsn = "postgresql://tusker@127.0.0.1:1/tusker_prepare_threshold_test"
+    pool = storage_module._pool_for(dsn)
+    try:
+        assert pool.kwargs.get("prepare_threshold", "absent") is None
+        assert pool.kwargs.get("application_name") == "tusker-gateway"
+    finally:
+        pool.close()
+        storage_module._POOLS.pop(dsn, None)

@@ -4436,3 +4436,121 @@ async def test_oversized_appcheck_header_is_rejected_at_line_limit(app, client):
 
     assert response.status == 400
     mock_chat.assert_not_awaited()
+
+
+def test_public_stream_error_names_state_store_fault_as_gateway_fault():
+    """A local state-store fault must not be reported as an upstream failure.
+
+    2026-12-14: an in-place ``ALTER TABLE breakers ... TYPE double precision``
+    invalidated psycopg's cached plan on live pooled connections. The breaker
+    read then raised SQLSTATE 0A000 inside the request path and the terminal
+    SSE frame said "Upstream provider error: cached plan must not change result
+    type" (req_b940c9e02c7a52cd), pointing operators at the LLM providers
+    instead of the gateway's own database.
+    """
+    import sqlite3
+
+    message, code = _public_stream_error(
+        sqlite3.OperationalError("cached plan must not change result type"),
+        request_id="req_b940c9e02c7a52cd",
+        provider="openrouter",
+        model="z-ai/glm-5.3",
+    )
+
+    assert code == "state_store_unavailable"
+    assert "state store failed" in message
+    assert "req_b940c9e02c7a52cd" in message
+    assert "Upstream provider error" not in message
+    assert "cached plan" not in message
+
+
+def test_public_provider_failure_response_uses_503_for_state_store_faults():
+    """A local database fault is retryable gateway unavailability, not a 502.
+
+    502 says "the upstream provider rejected this"; a client that reads it
+    quarantines a healthy route for a fault that never reached the provider.
+    """
+    import sqlite3
+
+    response = _public_provider_failure_response(
+        sqlite3.OperationalError("cached plan must not change result type"),
+        request_id="req_b940c9e02c7a52cd",
+    )
+    body = json.loads(response.body.decode("utf-8"))
+
+    assert response.status == 503
+    assert response.headers["Retry-After"] == "5"
+    assert body["error"]["code"] == "state_store_unavailable"
+    assert "req_b940c9e02c7a52cd" in body["error"]["message"]
+
+
+def test_local_state_store_fault_detects_driver_errors_by_origin():
+    """Classification is by origin, not by message text.
+
+    A wrapped driver error (psycopg's ``OperationalError`` raised inside a
+    storage helper) carries its module name or a ``sqlstate``; a plain
+    provider error carries neither and must keep its existing wording.
+    """
+    from tusker_gateway.endpoints import _is_local_state_store_fault
+
+    class _DriverError(Exception):
+        sqlstate = "0A000"
+        __module__ = "psycopg.errors"
+
+    assert _is_local_state_store_fault(_DriverError("boom")) is True
+    assert _is_local_state_store_fault(ProviderError("provider said no")) is False
+    assert _is_local_state_store_fault(None) is False
+    assert _is_local_state_store_fault(RuntimeError("provider said no")) is False
+
+
+@pytest.mark.asyncio
+async def test_pool_fallback_does_not_blame_a_candidate_for_a_state_store_fault(
+    tmp_path,
+):
+    """A local database fault is not provider-health evidence.
+
+    2026-12-14 (req_b940c9e02c7a52cd): the breaker read raised SQLSTATE 0A000
+    ``cached plan must not change result type``. Whatever the escape route, the
+    candidate about to be tried was healthy, so the fault must not increment its
+    breaker counters and send later requests past a route that never failed.
+    """
+    from tusker_gateway.circuit_breaker import BreakerConfig, CircuitBreaker
+    from tusker_gateway.endpoints import _call_with_pool_fallback
+
+    class _DriverFault(Exception):
+        sqlstate = "0A000"
+        __module__ = "psycopg.errors"
+
+    pool_manager = MagicMock()
+    pool_manager.fallback_pools.return_value = ()
+    pool_manager.select.side_effect = [("openrouter", "z-ai/glm-5.3")] + [None] * 8
+
+    upstream = MagicMock()
+    upstream.chat = AsyncMock(
+        side_effect=_DriverFault("cached plan must not change result type")
+    )
+
+    breaker = CircuitBreaker(
+        BreakerConfig(enabled=True, path=str(tmp_path / "breaker.db"))
+    )
+    breaker.record_failure("openrouter", "z-ai/glm-5.3")
+    before = breaker._read("openrouter", "z-ai/glm-5.3")["consecutive_failures"]
+    assert before == 1
+
+    with pytest.raises(_DriverFault):
+        await _call_with_pool_fallback(
+            {"pools": {}},
+            {
+                "model": "hermes-privacy",
+                "messages": [{"role": "user", "content": "hello"}],
+            },
+            upstream,
+            breaker=breaker,
+            request=SimpleNamespace(app={"pool_manager": pool_manager}),
+        )
+
+    after = breaker._read("openrouter", "z-ai/glm-5.3")
+    assert after["consecutive_failures"] == before, (
+        "a gateway state-store fault was recorded against a healthy candidate"
+    )
+    assert after["state"] == "closed"

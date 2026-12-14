@@ -309,7 +309,7 @@ class CircuitBreaker:
         self._store_fault_count += 1
         now = time.monotonic()
         if (
-            self._store_fault_count > 1
+            self._store_fault_reported_at
             and now - self._store_fault_reported_at < _STORE_FAULT_REPORT_INTERVAL_SECS
         ):
             return

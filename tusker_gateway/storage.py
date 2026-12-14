@@ -310,7 +310,28 @@ def _pool_for(dsn: str) -> Any:
             min_size=0,
             max_size=max_size,
             timeout=_database_connect_timeout(),
-            kwargs={"application_name": "tusker-gateway"},
+            kwargs={
+                "application_name": "tusker-gateway",
+                # Never let psycopg prepare statements server-side on the
+                # shared state database. After ``prepare_threshold`` executions
+                # on one connection psycopg creates a PostgreSQL prepared
+                # statement and reuses its cached plan; any migration that
+                # changes a *result type* invalidates those plans and the next
+                # execution fails with SQLSTATE 0A000 ``cached plan must not
+                # change result type``. That failure arrives after the request
+                # was already committed to a streaming 200, psycopg does not
+                # retry it, and it breaks *other* replicas' connections, not
+                # the one that ran the DDL — on 2026-12-14 an in-place
+                # ``ALTER TABLE breakers ALTER COLUMN cooldown_secs TYPE double
+                # precision`` failed live requests across replicas until every
+                # workload sharing the pool was restarted
+                # (req_b940c9e02c7a52cd). State-DB statements are tiny and rare
+                # next to upstream LLM latency, so paying a server-side parse
+                # per execution costs nothing measurable, while cached plans
+                # make every future column-type migration a request-path
+                # hazard. See docs/incidents/2026-12-14-cached-plan-invalidation.md.
+                "prepare_threshold": None,
+            },
             open=True,
         )
         _POOLS[dsn] = pool
