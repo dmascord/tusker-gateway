@@ -4,6 +4,8 @@ from __future__ import annotations
 import os
 import time
 
+import logging
+
 import pytest
 
 from tusker_gateway.circuit_breaker import (
@@ -607,3 +609,172 @@ def test_disabled_breaker_returns_none_for_ceiling(tmp_breaker_path):
     cb.record_accepted_payload("p", "m", 1024)
     cb.record_rejected_payload("p", "m", 1024)
     assert cb.payload_ceiling_bytes("p", "m") is None
+
+
+class _CooldownTypeCursor:
+    def __init__(self, rows=()):
+        self._rows = list(rows)
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def fetchall(self):
+        return list(self._rows)
+
+
+class _CooldownTypeConnection:
+    """Just enough of ``DatabaseConnection`` to run ``_ensure_db``."""
+
+    is_postgres = True
+    degraded = False
+
+    def __init__(self, cooldown_type: str):
+        self.cooldown_type = cooldown_type
+        self.statements: list[str] = []
+
+    def execute(self, sql, parameters=()):
+        text = " ".join(str(sql).split())
+        self.statements.append(text)
+        if "information_schema.columns" in text:
+            if "column_name" in text and "data_type" not in text:
+                # The column-name query: every column already exists, so no
+                # ADD COLUMN migration fires in this stub.
+                return _CooldownTypeCursor([
+                    ("provider",), ("model",), ("state",),
+                    ("consecutive_failures",), ("window_failures",),
+                    ("window_total",), ("window_started_at",),
+                    ("opened_at",), ("cooldown_secs",),
+                    ("half_open_probe_inflight",), ("half_open_probes",),
+                    ("half_open_successes",), ("half_open_failures",),
+                    ("half_open_epoch",),
+                ])
+            # The data-type query: the cooldown column reports its type.
+            return _CooldownTypeCursor([(self.cooldown_type,)])
+        if "CREATE TABLE" in text.upper() or "ALTER TABLE" in text.upper():
+            return _CooldownTypeCursor([])
+        return _CooldownTypeCursor()
+
+    def commit(self):  # pragma: no cover - parity with the real connection
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class _CooldownTypeDatabase:
+    is_postgres = True
+
+    def __init__(self, conn):
+        self._conn = conn
+
+    def connection(self):
+        return self._conn
+
+
+def _ensure_db_with_cooldown_type(cooldown_type: str):
+    conn = _CooldownTypeConnection(cooldown_type)
+    cb = CircuitBreaker.__new__(CircuitBreaker)
+    cb._config = BreakerConfig(enabled=True, path="postgres://stub")
+    cb._db = _CooldownTypeDatabase(conn)
+    cb._ensure_db()
+    return conn
+
+
+def test_postgres_schema_widens_a_real_cooldown_secs_column():
+    conn = _ensure_db_with_cooldown_type("real")
+
+    alters = [s for s in conn.statements if s.startswith("ALTER TABLE")]
+    assert alters, "a single-precision cooldown_secs column was never migrated"
+    assert any(
+        "ALTER COLUMN cooldown_secs TYPE double precision" in s and
+        "USING cooldown_secs::double precision" in s
+        for s in alters
+    )
+
+
+def test_postgres_schema_leaves_a_double_precision_cooldown_alone():
+    conn = _ensure_db_with_cooldown_type("double precision")
+
+    alters = [s for s in conn.statements if s.startswith("ALTER TABLE")]
+    assert not any("cooldown_secs" in s for s in alters)
+
+
+class _StoreFault(RuntimeError):
+    """Stand-in for psycopg's FeatureNotSupported (SQLSTATE 0A000).
+
+    ``cached plan must not change result type`` is raised when a plan cached
+    on a long-lived pooled connection is invalidated by a column-type change
+    on another connection, e.g. the epoch/cooldown widening migrations.
+    """
+
+    sqlstate = "0A000"
+
+
+class _FailingDatabase:
+    """A state database whose every connection raises a stale-plan fault."""
+
+    is_postgres = True
+
+    def connection(self):
+        raise _StoreFault("cached plan must not change result type")
+
+
+def _fail_store(cb) -> None:
+    cb._db = _FailingDatabase()
+
+
+def test_store_fault_fails_open_rather_than_failing_the_request(tmp_breaker_path):
+    """A breaker-store fault must not terminate a client request.
+
+    2026-12-14: a column-type migration on the ``breakers`` table invalidated
+    cached plans on live pooled connections; ``check()`` raised
+    ``cached plan must not change result type`` into the request path and two
+    OMP turns ended with a 502 (req_b940c9e02c7a52cd).
+    """
+    cb = CircuitBreaker(_cfg(tmp_breaker_path, consecutive_failures=1))
+    cb.record_failure("p", "m")
+    # Even with the breaker OPEN and the store unreadable, the request runs:
+    # the breaker is advisory, the pool's cooldown/capability filters still
+    # apply and a closed breaker cannot be *worse* than no breaker at all.
+    _fail_store(cb)
+
+    decision = cb.check("p", "m")
+
+    assert decision.allowed is True
+    assert decision.reason == "breaker store unavailable"
+
+
+def test_store_fault_never_raises_from_bookkeeping(tmp_breaker_path):
+    """record_* / advisory reads degrade to their safe default.
+
+    ``record_failure`` runs inside the failover handler's ``except`` block, so
+    a store fault there replaced the real upstream error the caller was
+    already reporting.
+    """
+    cb = CircuitBreaker(_cfg(tmp_breaker_path))
+    _fail_store(cb)
+
+    cb.record_failure("p", "m")
+    cb.record_success("p", "m")
+    cb.record_accepted_payload("p", "m", 1024)
+    cb.record_rejected_payload("p", "m", 1024)
+
+    assert cb.consecutive_failures("p", "m") == 0
+    assert cb.payload_ceiling_bytes("p", "m") is None
+    assert cb.is_active("p", "m") is False
+    assert cb.snapshot() == {}
+
+
+def test_store_fault_warning_is_rate_limited(caplog, tmp_breaker_path):
+    cb = CircuitBreaker(_cfg(tmp_breaker_path))
+    _fail_store(cb)
+
+    with caplog.at_level(logging.WARNING, logger="tusker_gateway.circuit_breaker"):
+        for _ in range(5):
+            cb.check("p", "m")
+
+    faults = [r for r in caplog.records if "breaker store" in r.getMessage()]
+    assert len(faults) == 1

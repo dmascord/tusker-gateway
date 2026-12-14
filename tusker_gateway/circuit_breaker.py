@@ -36,19 +36,56 @@ Storage:
 """
 from __future__ import annotations
 
+import functools
 import os
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator, TypeVar
 
 import logging
 
 from tusker_gateway.storage import shared_database
 
 logger = logging.getLogger(__name__)
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+# How long a repeated breaker-store fault stays silent. A schema change or a
+# database restart produces one fault per request on every replica; logging
+# each one buries the operator signal it is trying to send.
+_STORE_FAULT_REPORT_INTERVAL_SECS = 60.0
+
+
+def _advisory_on_store_fault(fallback: Any = None) -> Callable[[_F], _F]:
+    """Make a breaker operation advisory: a state-store fault must not fail a request.
+
+    Breakers are an additional control on top of the pool's cooldown and
+    capability filters, so "the breaker table cannot be read/written right
+    now" must degrade to "no breaker opinion", never to a failed client
+    request. On 2026-12-14 a column-type migration invalidated the cached
+    plan of the breaker ``SELECT`` on live pooled connections; the resulting
+    ``cached plan must not change result type`` propagated out of ``check()``
+    and two OMP turns were terminated with a 502
+    (req_b940c9e02c7a52cd, req_326569796a16f847). The same fault inside
+    ``record_failure`` also masked the real upstream error it was called to
+    account for.
+    """
+
+    def decorate(method: _F) -> _F:
+        @functools.wraps(method)
+        def wrapper(self: "CircuitBreaker", *args: Any, **kwargs: Any) -> Any:
+            try:
+                return method(self, *args, **kwargs)
+            except Exception as exc:  # noqa: BLE001 - breaker state is advisory
+                self._note_store_fault(method.__name__, exc)
+                return fallback
+
+        return wrapper  # type: ignore[return-value]
+
+    return decorate
 
 
 def _default_path() -> str:
@@ -131,6 +168,8 @@ class CircuitBreaker:
     def __init__(self, config: BreakerConfig):
         self._config = config
         self.stats = BreakerStats()
+        self._store_fault_count = 0
+        self._store_fault_reported_at = 0.0
         self._db = shared_database(config.path) if config.enabled else None
         if not config.enabled:
             return
@@ -157,7 +196,7 @@ class CircuitBreaker:
                     window_total INTEGER NOT NULL DEFAULT 0,
                     window_started_at REAL NOT NULL DEFAULT 0,
                     opened_at REAL,
-                    cooldown_secs REAL,
+                    cooldown_secs DOUBLE PRECISION,
                     half_open_probe_inflight INTEGER NOT NULL DEFAULT 0,
                     half_open_probes INTEGER NOT NULL DEFAULT 0,
                     half_open_successes INTEGER NOT NULL DEFAULT 0,
@@ -183,7 +222,7 @@ class CircuitBreaker:
                 conn.execute(
                     "ALTER TABLE breakers ADD COLUMN "
                     + ("IF NOT EXISTS " if self._db.is_postgres else "")
-                    + "cooldown_secs REAL"
+                    + "cooldown_secs DOUBLE PRECISION"
                 )
             # Migration: add half_open_probes column for atomic per-row probe
             # reservation counting under concurrency.
@@ -215,6 +254,26 @@ class CircuitBreaker:
                     + ("IF NOT EXISTS " if self._db.is_postgres else "")
                     + "half_open_epoch INTEGER NOT NULL DEFAULT 0"
                 )
+            # Migration: cooldown_secs was REAL (float4 on PostgreSQL). An
+            # upstream-stated monthly-reset window is ~2.6e6 seconds; while
+            # that stays below float4's exact-integer boundary (2**24) the
+            # values round-trip exactly, so the observable damage today is
+            # sub-second drift. Widening to DOUBLE PRECISION eliminates the
+            # whole float4 class for this duration column and matches the
+            # epoch sweep's treatment of the absolute timestamp columns.
+            if self._db.is_postgres:
+                cur = conn.execute(
+                    "SELECT data_type FROM information_schema.columns "
+                    "WHERE table_schema = current_schema() "
+                    "AND table_name = 'breakers' "
+                    "AND column_name = 'cooldown_secs'"
+                )
+                dtype_row = cur.fetchone()
+                if dtype_row and str(dtype_row[0]) == "real":
+                    conn.execute(
+                        "ALTER TABLE breakers ALTER COLUMN cooldown_secs "
+                        "TYPE double precision USING cooldown_secs::double precision"
+                    )
             # Migration: add payload_ceiling_bytes for learned per-route
             # request-body limits. A successful dispatch of N bytes raises
             # the ceiling to N; an upstream 413 at N lowers it below N.
@@ -239,6 +298,32 @@ class CircuitBreaker:
             )
             conn.commit()
 
+    def _note_store_fault(self, operation: str, exc: BaseException) -> None:
+        """Report a breaker-store fault without flooding the log.
+
+        Rate limited per process: one warning, then at most one per
+        ``_STORE_FAULT_REPORT_INTERVAL_SECS`` carrying the number of faults
+        suppressed in between. The breaker is advisory, so callers fail open
+        or drop bookkeeping instead of surfacing the fault.
+        """
+        self._store_fault_count += 1
+        now = time.monotonic()
+        if (
+            self._store_fault_count > 1
+            and now - self._store_fault_reported_at < _STORE_FAULT_REPORT_INTERVAL_SECS
+        ):
+            return
+        logger.warning(
+            "breaker store %s failed (%s: %s); breaker state is advisory, "
+            "failing open (%d fault(s) since last report)",
+            operation,
+            exc.__class__.__name__,
+            exc,
+            self._store_fault_count,
+        )
+        self._store_fault_count = 0
+        self._store_fault_reported_at = now
+
     def _policy_for(self, provider: str) -> BreakerPolicy:
         return self._config.overrides.get(provider, self._config.policy)
 
@@ -261,6 +346,23 @@ class CircuitBreaker:
         """
         if not self._config.enabled:
             return BreakerDecision(allowed=True, state=BreakerState.CLOSED)
+        try:
+            return self._check(provider, model, allow_open_probe=allow_open_probe)
+        except Exception as exc:  # noqa: BLE001 - fail open, breaker state is advisory
+            self._note_store_fault("check", exc)
+            return BreakerDecision(
+                allowed=True,
+                state=BreakerState.CLOSED,
+                reason="breaker store unavailable",
+            )
+
+    def _check(
+        self,
+        provider: str,
+        model: str,
+        *,
+        allow_open_probe: bool = False,
+    ) -> BreakerDecision:
         now = time.time()
         row = self._read(provider, model)
         state = BreakerState(row["state"]) if row else BreakerState.CLOSED
@@ -406,6 +508,7 @@ class CircuitBreaker:
                     return None
                 return int(row[0])
 
+    @_advisory_on_store_fault()
     def record_success(
         self,
         provider: str,
@@ -485,6 +588,7 @@ class CircuitBreaker:
                 cooldown_secs=None,
             )
 
+    @_advisory_on_store_fault()
     def record_failure(
         self,
         provider: str,
@@ -596,6 +700,7 @@ class CircuitBreaker:
                     ),
                 )
 
+    @_advisory_on_store_fault()
     def release_probe(self, provider: str, model: str) -> None:
         """Mark the in-flight half-open probe as completed (success OR failure).
 
@@ -616,6 +721,7 @@ class CircuitBreaker:
                 (provider, model, BreakerState.HALF_OPEN.value),
             )
 
+    @_advisory_on_store_fault(False)
     def is_active(self, provider: str, model: str, *, now: float | None = None) -> bool:
         """Return whether the route is still inside an OPEN quarantine window.
 
@@ -635,6 +741,7 @@ class CircuitBreaker:
         cooldown = row.get("cooldown_secs") or policy.cooldown_secs
         return (now if now is not None else time.time()) - float(opened_at) < float(cooldown)
 
+    @_advisory_on_store_fault({})
     def snapshot(self) -> dict[str, dict[str, Any]]:
         """Return current breaker state for the dashboard."""
         if not self._config.enabled:
@@ -660,6 +767,7 @@ class CircuitBreaker:
     def stats_snapshot(self) -> dict[str, int]:
         return self.stats.snapshot()
 
+    @_advisory_on_store_fault(0)
     def consecutive_failures(self, provider: str, model: str) -> int:
         """Return the current consecutive-failure count, or 0.
 
@@ -675,6 +783,7 @@ class CircuitBreaker:
             return 0
         return int(row.get("consecutive_failures") or 0)
 
+    @_advisory_on_store_fault(None)
     def payload_ceiling_bytes(self, provider: str, model: str) -> int | None:
         """Return the largest request body known to be accepted, or ``None``.
 
@@ -692,6 +801,7 @@ class CircuitBreaker:
         value = row.get("payload_ceiling_bytes")
         return int(value) if value is not None else None
 
+    @_advisory_on_store_fault()
     def record_accepted_payload(self, provider: str, model: str, size: int) -> None:
         """Raise the route's accepted-payload ceiling after a success.
 
@@ -720,6 +830,7 @@ class CircuitBreaker:
             return
         self._update(provider, model, payload_ceiling_bytes=size)
 
+    @_advisory_on_store_fault()
     def record_rejected_payload(self, provider: str, model: str, size: int) -> None:
         """Lower the route's accepted-payload ceiling after an upstream 413.
 
