@@ -984,3 +984,216 @@ def test_cache_scope_lookup_must_not_consume_a_probe_slot(tmp_breaker_path):
         "the read-only scope lookup consumed a probe slot: "
         f"probes={row['half_open_probes']}"
     )
+
+
+def test_admitted_probe_carries_a_lease_expiry(tmp_breaker_path):
+    """An admitted half-open probe must record when its lease expires.
+
+    The lease expiry is what lets the breaker reclaim a probe that never
+    completed. Without it the route holds its probe slot until a process
+    restart runs the startup recovery.
+    """
+    cb = CircuitBreaker(_cfg(
+        tmp_breaker_path,
+        consecutive_failures=1,
+        cooldown_secs=0.02,
+        probe_lease_secs=900.0,
+    ))
+    cb.record_failure("p", "m")
+    time.sleep(0.05)
+
+    decision = cb.check("p", "m")
+    assert decision.allowed and decision.state == BreakerState.HALF_OPEN
+
+    row = cb._read("p", "m")
+    assert row is not None
+    assert row["half_open_probe_inflight"] == 1
+    assert row["lease_expires_at"] is not None, (
+        "the admitted probe recorded no lease expiry"
+    )
+    # The lease must outlive the probe's own completion, i.e. it is in
+    # the future relative to now.
+    assert float(row["lease_expires_at"]) > time.time()
+
+
+def test_expired_probe_lease_is_reclaimed_and_a_fresh_probe_admitted(tmp_breaker_path):
+    """A probe that never completed must not block the route forever.
+
+    The abandoned lease holds inflight=1 and consumes the route's probe
+    slot, so every later request is short-circuited with "half-open probe
+    limit" until a process restart runs startup recovery. Once the lease
+    TTL elapses the breaker must reclaim the slot and admit a fresh probe.
+    """
+    cb = CircuitBreaker(_cfg(
+        tmp_breaker_path,
+        consecutive_failures=1,
+        cooldown_secs=0.02,
+        probe_lease_secs=0.05,
+    ))
+    cb.record_failure("p", "m")
+    time.sleep(0.05)
+
+    first = cb.check("p", "m")
+    assert first.allowed and first.state == BreakerState.HALF_OPEN
+
+    # The probe is admitted and never completes: the lease is stranded.
+    row = cb._read("p", "m")
+    assert row is not None
+    assert row["half_open_probe_inflight"] == 1
+
+    # While the lease is live the route is still short-circuited.
+    blocked = cb.check("p", "m")
+    assert not blocked.allowed, (
+        "the route admitted a second probe while the first lease was live"
+    )
+    assert blocked.reason == "half-open probe limit"
+
+    # Once the TTL elapses the lease is abandoned and must be reclaimed.
+    time.sleep(0.1)
+    reclaimed = cb.check("p", "m")
+    assert reclaimed.allowed, (
+        "the expired probe lease was not reclaimed: "
+        f"reason={reclaimed.reason}"
+    )
+    assert reclaimed.state == BreakerState.HALF_OPEN
+
+    row = cb._read("p", "m")
+    assert row is not None
+    assert row["half_open_probe_inflight"] == 1, (
+        "the reclaimed route did not take a fresh lease: "
+        f"inflight={row['half_open_probe_inflight']}"
+    )
+    assert row["lease_expires_at"] is not None, (
+        "the fresh probe recorded no lease expiry"
+    )
+
+
+def test_live_probe_lease_is_not_stolen_before_the_ttl(tmp_breaker_path):
+    """A probe that is still running must not be reclaimed mid-flight.
+
+    The TTL bounds how long a lease is honoured; it must exceed the
+    longest possible attempt so a live probe is never taken away from
+    under a running request.
+    """
+    cb = CircuitBreaker(_cfg(
+        tmp_breaker_path,
+        consecutive_failures=1,
+        cooldown_secs=0.02,
+        probe_lease_secs=900.0,
+    ))
+    cb.record_failure("p", "m")
+    time.sleep(0.05)
+
+    cb.check("p", "m")
+    # A second check inside the TTL must not reclaim the live lease.
+    blocked = cb.check("p", "m")
+    assert not blocked.allowed
+    assert blocked.reason == "half-open probe limit"
+
+    row = cb._read("p", "m")
+    assert row is not None
+    assert row["half_open_probe_inflight"] == 1, (
+        "the live probe's lease was stolen before the TTL elapsed: "
+        f"inflight={row['half_open_probe_inflight']}"
+    )
+
+
+def test_release_probe_clears_the_lease_expiry(tmp_breaker_path):
+    """Releasing a probe must clear the lease expiry with the lease."""
+    cb = CircuitBreaker(_cfg(
+        tmp_breaker_path,
+        consecutive_failures=1,
+        cooldown_secs=0.02,
+    ))
+    cb.record_failure("p", "m")
+    time.sleep(0.05)
+    cb.check("p", "m")
+
+    row = cb._read("p", "m")
+    assert row is not None
+    assert row["lease_expires_at"] is not None
+
+    cb.release_probe("p", "m")
+
+    row = cb._read("p", "m")
+    assert row is not None
+    assert row["lease_expires_at"] is None, (
+        "the released lease kept its expiry: "
+        f"lease_expires_at={row['lease_expires_at']}"
+    )
+    assert row["half_open_probe_inflight"] == 0
+    assert row["half_open_probes"] == 0
+
+
+def test_probe_completion_clears_the_lease_expiry(tmp_breaker_path):
+    """A completed probe must clear the lease expiry with the lease."""
+    cb = CircuitBreaker(_cfg(
+        tmp_breaker_path,
+        consecutive_failures=1,
+        cooldown_secs=0.02,
+    ))
+    cb.record_failure("p", "m")
+    time.sleep(0.05)
+    decision = cb.check("p", "m")
+    assert decision.allowed
+
+    cb.record_success(
+        "p", "m", probe=True, half_open_epoch=decision.half_open_epoch
+    )
+
+    row = cb._read("p", "m")
+    assert row is not None
+    assert row["lease_expires_at"] is None, (
+        "the completed probe kept its lease expiry: "
+        f"lease_expires_at={row['lease_expires_at']}"
+    )
+
+
+def test_probe_lease_ttl_is_configurable_from_env():
+    cfg = load_circuit_config_from_env(env={
+        "TUSKER_CIRCUIT_ENABLED": "true",
+        "TUSKER_CIRCUIT_PROBE_LEASE_SECS": "1200",
+    })
+    assert cfg.policy.probe_lease_secs == 1200
+
+
+def test_legacy_lease_without_an_expiry_is_reclaimed(tmp_breaker_path):
+    """A lease written before the TTL column existed must still self-heal.
+
+    Rows created before the ``lease_expires_at`` column was added carry no
+    expiry, so a reclaim that only looks at expired timestamps would never
+    touch them. Those rows are exactly the ones stranded in production:
+    their probe was abandoned before the TTL existed, so the lease must be
+    reclaimed without an expiry to compare against.
+    """
+    cb = CircuitBreaker(_cfg(
+        tmp_breaker_path,
+        consecutive_failures=1,
+        cooldown_secs=0.02,
+    ))
+    cb.record_failure("p", "m")
+    time.sleep(0.05)
+    cb.check("p", "m")
+
+    # Simulate a row written by the pre-TTL code: the probe was abandoned
+    # and the lease carries no expiry.
+    cb._update("p", "m", lease_expires_at=None)
+    row = cb._read("p", "m")
+    assert row is not None
+    assert row["half_open_probe_inflight"] == 1
+    assert row["lease_expires_at"] is None
+
+    # The route must be recoverable: the legacy lease is reclaimed and a
+    # fresh probe admitted.
+    decision = cb.check("p", "m")
+    assert decision.allowed, (
+        "the legacy lease without an expiry was never reclaimed: "
+        f"reason={decision.reason}"
+    )
+    assert decision.state == BreakerState.HALF_OPEN
+
+    row = cb._read("p", "m")
+    assert row is not None
+    assert row["lease_expires_at"] is not None, (
+        "the reclaimed route did not take a fresh lease expiry"
+    )
