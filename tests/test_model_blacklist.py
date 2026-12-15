@@ -83,6 +83,36 @@ def test_blacklisted_model_is_not_selected(tmp_path):
     assert manager.select("code") == ("openrouter", "safe-model")
 
 
+def test_paid_kilo_muse_is_blacklisted_but_free_sibling_is_not(monkeypatch):
+    """The paid Muse slug needs a Kilo sign-in; the free slug does not."""
+    monkeypatch.setenv("TUSKER_BLACKLISTED_MODELS", "kilo/meta/muse-ember-1.1")
+    config = load_config()
+    assert model_is_blacklisted(config, "kilo", "meta/muse-ember-1.1")
+    assert not model_is_blacklisted(config, "kilo", "meta/muse-ember-1.1:free")
+
+
+def test_paid_kilo_muse_is_not_selected(tmp_path):
+    manager = PoolManager(
+        {
+            "pools": {
+                "code": PoolConfig(
+                    "code",
+                    [
+                        {"provider": "kilo", "model": "meta/muse-ember-1.1"},
+                        {"provider": "kilo", "model": "meta/muse-ember-1.1:free"},
+                    ],
+                ),
+            },
+            "blacklisted_models": ("kilo/meta/muse-ember-1.1",),
+            "quality_db_path": os.path.join(tmp_path, "quality.db"),
+            "tool_capability_db_path": os.path.join(tmp_path, "capability.db"),
+            "excluded_providers": [],
+            "provider_api_keys": {"kilo": "test"},
+        }
+    )
+    assert manager.select("code") == ("kilo", "meta/muse-ember-1.1:free")
+
+
 def test_high_impact_tools_only_select_trusted_models(tmp_path):
     manager = PoolManager(
         {
