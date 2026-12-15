@@ -290,6 +290,51 @@ async def test_commandcode_meta_tool_choice_uses_auto_only():
 
 
 @pytest.mark.asyncio
+async def test_kilo_meta_tool_choice_uses_auto_only():
+    """Kilo's Muse routes proxy to Meta, which rejects required/named choices."""
+    client = _make_client({"kilo": "kilo-test-key"})
+    endpoint = {
+        "base_url": "https://api.kilo.ai/api/openrouter",
+        "chat_path": "/chat/completions",
+        "auth_type": "bearer",
+    }
+    tool = {"type": "function", "function": {"name": "probe", "parameters": {}}}
+    try:
+        for choice in ("required", {"type": "function", "function": {"name": "probe"}}):
+            _headers, body = await client._build_request(  # noqa: SLF001
+                provider="kilo",
+                model="meta/muse-ember-1.1:free",
+                messages=[{"role": "user", "content": "hi"}],
+                stream=True,
+                api_key=None,
+                tools=[tool],
+                tool_choice=choice,
+                extra_headers=None,
+                extra_body=None,
+                endpoint=endpoint,
+            )
+            assert body["tool_choice"] == "auto"
+            assert body["tools"][0]["function"]["name"] == "probe"
+
+        _headers, body = await client._build_request(  # noqa: SLF001
+            provider="kilo",
+            model="meta/muse-ember-1.1:free",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            api_key=None,
+            tools=[tool],
+            tool_choice="none",
+            extra_headers=None,
+            extra_body=None,
+            endpoint=endpoint,
+        )
+        assert "tools" not in body
+        assert "tool_choice" not in body
+    finally:
+        await client._http.close()  # noqa: SLF001
+
+
+@pytest.mark.asyncio
 async def test_opencode_go_meta_tool_choice_uses_auto_only():
     """OpenCode Go proxies Muse slugs to Meta, which rejects required/named."""
     client = _make_client({"opencode-go": "opencode-go-test-key"})
