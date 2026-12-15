@@ -221,7 +221,15 @@ spec:
           # 300-token text turn and 5.6 s for a tool turn versus 16.4 s
           # and 18.0 s for qwen3.8-27b, so it is the fastest route on
           # the MLX Mac.
-          value: ollama-cloud/minimax-m2.7,ollama-cloud/mistral-large-3:675b,ollama-cloud/nemotron-3-nano:30b,opencode-go/qwen3.6-plus,opencode-go/deepseek-v4-flash,groq/qwen/qwen3.6-27b,xiaomi/mimo-v2.5
+          #
+          # kilo/meta/muse-ember-1.1 (the paid Muse Ember slug) requires a Kilo
+          # account sign-in: the free route is anonymous, but the paid slug
+          # returns 401 PAID_MODEL_AUTH_REQUIRED ("You need to sign in to use
+          # this model"). The route was auto-discovered through the kilo
+          # authenticated catalog and failed every request. The free sibling
+          # (kilo/meta/muse-ember-1.1:free) is qualified and stays in the
+          # pool, so exclude only the paid slug.
+          value: ollama-cloud/minimax-m2.7,ollama-cloud/mistral-large-3:675b,ollama-cloud/nemotron-3-nano:30b,opencode-go/qwen3.6-plus,opencode-go/deepseek-v4-flash,groq/qwen/qwen3.6-27b,xiaomi/mimo-v2.5,kilo/meta/muse-ember-1.1
         - name: TUSKER_GREYLISTED_MODELS
           value: ''
         # Comma-separated provider/model globs allowed to emit direct
