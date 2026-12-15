@@ -589,7 +589,7 @@ free into the pool's allowlist. Discovery differs per upstream:
 | `opencode-cli` | Every model in the `opencode/` namespace of the pinned CLI's `opencode models` output — the CLI's own eligibility list. The key-filtered HTTP `/zen/v1/models` catalog omits CLI-exclusive free models, so it is not used as a filter |
 | `meta` | Meta Model API catalog at `/v1/models`; no per-row pricing is published, so catalog discovery would exclude unpriced routes from cheap pools. `muse-ember-1.1` is carried as a static curated code-pool route with `input_modalities: ["text", "image"]` and a 1,048,576-token built-in window. `meta` is `zdr_ok=False` and is not in the privacy pool's `auto_catalog_providers` until ZDR is explicitly enabled. |
 
-Meta accepts only `tool_choice: "auto"`; it rejects `none`, `required`, and named function choices. The gateway maps required/named choices to `auto` on direct Meta, Command Code Muse, and OpenCode Go Muse routes, then validates the client-requested constraint against the returned stream. For `none`, it removes the tool declarations so the upstream cannot call a tool.
+Meta accepts only `tool_choice: "auto"`; it rejects `none`, `required`, and named function choices. The gateway maps required/named choices to `auto` on direct Meta, Command Code Muse, Kilo Muse, and OpenCode Go Muse routes, then validates the client-requested constraint against the returned stream. For `none`, it removes the tool declarations so the upstream cannot call a tool.
 
 Providers listed in `auto_catalog_providers` use their authenticated catalog
 as the account's allowlist rather than the zero-price test. This is the

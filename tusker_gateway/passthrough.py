@@ -231,9 +231,9 @@ def _strip_apim_luna_temperature(body: dict[str, Any], provider: str) -> None:
 # Routes whose upstream is Meta's Model API, directly or through a host that
 # forwards to it. Meta accepts only ``tool_choice: "auto"`` and rejects
 # ``"none"``, ``"required"``, and named function choices with HTTP 400
-# ("only `\"auto\"` is supported for `tool_choice`"). Command Code and
-# OpenCode Go both proxy these Muse slugs to that upstream.
-_META_UPSTREAM_PROVIDERS = frozenset({"commandcode", "opencode-go"})
+# ("only `\"auto\"` is supported for `tool_choice`"). Kilo, Command Code,
+# and OpenCode Go proxy these Muse slugs to that upstream.
+_META_UPSTREAM_PROVIDERS = frozenset({"commandcode", "kilo", "opencode-go"})
 _META_UPSTREAM_MODEL_PREFIXES = ("meta/muse-", "muse-ember", "muse-spark", "muse-wonder")
 
 
