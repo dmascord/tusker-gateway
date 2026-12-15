@@ -330,6 +330,21 @@ async def test_kilo_meta_tool_choice_uses_auto_only():
         )
         assert "tools" not in body
         assert "tool_choice" not in body
+
+        _headers, body = await client._build_request(  # noqa: SLF001
+            provider="kilo",
+            model="meta/muse-ember-1.1:free",
+            messages=[{"role": "user", "content": "hi"}],
+            stream=True,
+            api_key=None,
+            tools=[tool],
+            tool_choice="auto",
+            extra_headers=None,
+            extra_body=None,
+            endpoint=endpoint,
+        )
+        assert body["tool_choice"] == "auto"
+        assert body["tools"][0]["function"]["name"] == "probe"
     finally:
         await client._http.close()  # noqa: SLF001
 
