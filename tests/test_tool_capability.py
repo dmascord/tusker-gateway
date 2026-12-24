@@ -539,6 +539,54 @@ def test_composite_runner_retries_its_own_rate_limit(monkeypatch, tmp_path):
     assert record.status == "passed"
 
 
+def test_composite_runner_persists_auth_failure_and_skips_it_next_cycle(
+    monkeypatch, tmp_path
+):
+    from tusker_gateway.cooldown import clear_permanently_failed, is_permanently_failed
+
+    db, run = _composite_runner(monkeypatch, tmp_path)
+    clear_permanently_failed("ollama-cloud", "auth-bad")
+    probed: list[tuple[str, str]] = []
+
+    async def fake_probe(*args, **kwargs):
+        probed.append((kwargs["provider"], kwargs["model"]))
+        return {
+            "provider": kwargs["provider"],
+            "model": kwargs["model"],
+            "status": "auth_failed",
+            "http_status": 401,
+            "failure_class": "auth",
+        }
+
+    monkeypatch.setattr(
+        "tusker_gateway.tool_qualification.probe_image_tool_model", fake_probe
+    )
+    try:
+        results = asyncio.run(
+            run(
+                base_url="http://gateway.test",
+                model_pairs={("ollama-cloud", "auth-bad")},
+                max_age_secs=1.0,
+            )
+        )
+        assert results[0]["status"] == "auth_failed"
+        record = db.get("ollama-cloud", "auth-bad", COMPOSITE_CAPABILITY)
+        assert record is not None
+        assert record.status == "unavailable"
+        assert record.failure_class == "auth"
+        assert is_permanently_failed("ollama-cloud", "auth-bad")
+        assert asyncio.run(
+            run(
+                base_url="http://gateway.test",
+                model_pairs={("ollama-cloud", "auth-bad")},
+                max_age_secs=1.0,
+            )
+        ) == []
+        assert probed == [("ollama-cloud", "auth-bad")]
+    finally:
+        clear_permanently_failed("ollama-cloud", "auth-bad")
+
+
 def test_composite_runner_skips_quarantined_routes(monkeypatch, tmp_path):
     """A quarantined route must not be probed again.
 

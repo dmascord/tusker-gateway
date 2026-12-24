@@ -119,6 +119,22 @@ def test_model_capability_db_round_trip_and_catalog_does_not_downgrade_probe(tmp
     assert summary["by_capability"]["input_image"]["passed"] == 1
 
 
+def test_model_capability_db_persists_auth_failed_as_unavailable(tmp_path):
+    db = ModelCapabilityDB(str(tmp_path / "model-capability.db"))
+    record = db.record(
+        provider="synthetic",
+        model="auth-bad",
+        capability="structured_output",
+        status="auth_failed",
+        source="structured_probe",
+        http_status=401,
+        failure_class="auth",
+    )
+    assert record.status == "unavailable"
+    assert record.failure_class == "auth"
+    assert record.transient is True
+
+
 def test_model_capability_db_keeps_unsupported_as_authoritative(tmp_path):
     db = ModelCapabilityDB(str(tmp_path / "model-capability.db"))
     db.record(

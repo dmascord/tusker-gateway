@@ -242,6 +242,14 @@ class ModelCapabilityDB:
         normalized_status = str(status).strip().lower()
         if not normalized_capability:
             raise ValueError("capability must not be empty")
+        # Qualification probes distinguish auth failures from transient
+        # unavailability in their own result shape, but persisted evidence is
+        # evidence-oriented: an auth failure is an unavailable route, with
+        # failure_class="auth" preserving why. Storing "auth_failed" here
+        # raised ValueError inside probe batches and aborted every remaining
+        # candidate.
+        if normalized_status == "auth_failed":
+            normalized_status = "unavailable"
         if normalized_status not in CAPABILITY_STATUSES:
             raise ValueError(f"unknown capability status: {status}")
         result = ModelCapability(

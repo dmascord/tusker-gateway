@@ -25,6 +25,7 @@ from typing import Any
 from tusker_gateway.catalog import CatalogRegistry, advertised_output_modalities
 from tusker_gateway.config import load_config
 from tusker_gateway.cooldown import is_account_quota_exhausted as _is_account_quota_exhausted
+from tusker_gateway.cooldown import is_permanently_failed
 from tusker_gateway.model_capability import (
     MODEL_CAPABILITY_PROBE_VERSION,
     ModelCapabilityDB,
@@ -989,16 +990,25 @@ async def run_image_tool_qualification(
         # reaches the gateway through its public boundary, so an unknown
         # route would otherwise be re-tested against a dead upstream and
         # counted as another provider failure.
-        unquarantined = [
-            pair
-            for pair in pairs
-            if not _route_is_quarantined(pair[0], pair[1], cooldown_store)
-        ]
-        skipped_quarantine = len(pairs) - len(unquarantined)
+        skipped_permanent = 0
+        unquarantined = []
+        for pair in pairs:
+            if is_permanently_failed(pair[0], pair[1]):
+                skipped_permanent += 1
+                continue
+            if _route_is_quarantined(pair[0], pair[1], cooldown_store):
+                continue
+            unquarantined.append(pair)
+        skipped_quarantine = len(pairs) - len(unquarantined) - skipped_permanent
         if skipped_quarantine:
             logger.info(
                 "composite qualification skipped_quarantined=%d",
                 skipped_quarantine,
+            )
+        if skipped_permanent:
+            logger.info(
+                "composite qualification skipped_permanent_failures=%d",
+                skipped_permanent,
             )
         pairs = unquarantined
         if max_age_secs is not None:
@@ -1055,6 +1065,8 @@ async def run_image_tool_qualification(
                     http_status=result.get("http_status"), latency_ms=result.get("latency_ms"),
                     failure_class=result.get("failure_class"),
                 )
+                if result.get("failure_class") == "auth":
+                    _record_durable_auth_failure(pair[0], pair[1], cooldown_store)
                 return result
         # Single-flight: overlapping cycles used to multiply one bounded
         # batch into a burst (43 probes in one second on 2026-10-27) that the
