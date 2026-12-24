@@ -169,6 +169,17 @@ route and fails only on transport/shape failures or explicit
 `no_embed_providers` / `no_reranker_providers` configuration errors; ordinary
 upstream quota or provider errors remain visible but do not block rollout.
 
+Qualification maintenance and media probes are primary-only. With multiple
+gateway replicas, `tusker_gateway/maintenance_primary.py` elects one process
+using a session-level PostgreSQL advisory lock and starts the probe loops only
+on that replica. The lock is released when the primary exits or loses its
+database session, letting a standby take over. SQLite mode is single-process
+and always runs the cycles. `/status` reports the replica's
+`qualification_maintenance.role` (`primary`, `standby`, `unavailable`, ...).
+Per-replica tasks whose process-local state must stay current (catalog and
+capability refresh, cooldown rehydration, config polling) and idempotent
+retention pruning still run independently.
+
 ## 3a. Monitoring rule deployment
 
 The tracked `k8s/prometheus-values.yaml` enables kube-state-metrics, which is

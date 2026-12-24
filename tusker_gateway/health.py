@@ -513,9 +513,14 @@ def status_handler(request: web.Request) -> web.Response:
         "state_store": storage_status(),
     }
     qualification_task = request.app.get("qualification_task")
+    maintenance_status = request.app.get("maintenance_primary_status") or {}
     status["qualification_maintenance"] = {
         "enabled": qualification_task is not None,
         "running": bool(qualification_task is not None and not qualification_task.done()),
+        "primary": bool(maintenance_status.get("primary", False)),
+        "role": maintenance_status.get("role", "disabled"),
+        "qualification_enabled": bool(maintenance_status.get("qualification_enabled", False)),
+        "media_enabled": bool(maintenance_status.get("media_enabled", False)),
     }
     semantic_cache = request.app.get("semantic_cache")
     status["semantic_cache"] = {

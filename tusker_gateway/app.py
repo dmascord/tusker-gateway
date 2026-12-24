@@ -529,18 +529,33 @@ def create_app() -> web.Application:
             )
         qualification_enabled = os.environ.get(
             "TUSKER_QUALIFICATION_MAINTENANCE_ENABLED", "0"
-        ).strip().lower()
-        if qualification_enabled not in {"0", "false", "no", "off"}:
-            from tusker_gateway.maintenance import qualification_maintenance_loop
+        ).strip().lower() not in {"0", "false", "no", "off"}
+        media_qualification_enabled = os.environ.get(
+            "TUSKER_MEDIA_QUALIFICATION_ENABLED", "0"
+        ).strip().lower() not in {"0", "false", "no", "off"}
+        if qualification_enabled or media_qualification_enabled:
+            from tusker_gateway.maintenance_primary import maintenance_primary_loop
 
-            app["qualification_task"] = asyncio.create_task(
-                qualification_maintenance_loop(
+            maintenance_status: dict[str, Any] = {}
+            app["maintenance_primary_status"] = maintenance_status
+            maintenance_task = asyncio.create_task(
+                maintenance_primary_loop(
                     stop_event,
                     credential_rotators=app.get("credential_rotators"),
+                    status=maintenance_status,
                 ),
-                name="qualification-maintenance",
+                name="maintenance-primary",
             )
-            startup_log.info("qualification maintenance task started")
+            app["maintenance_task"] = maintenance_task
+            if qualification_enabled:
+                app["qualification_task"] = maintenance_task
+            if media_qualification_enabled:
+                app["media_qualification_task"] = maintenance_task
+            startup_log.info(
+                "maintenance primary supervisor started (qualification=%s media=%s)",
+                qualification_enabled,
+                media_qualification_enabled,
+            )
         # Retention pruning is a state-hygiene guarantee and must run even
         # when qualification maintenance is disabled.
         from tusker_gateway.maintenance import retention_maintenance_loop
@@ -562,21 +577,6 @@ def create_app() -> web.Application:
             name="cooldown-rehydration",
         )
         startup_log.info("cooldown rehydration task started")
-        media_qualification_enabled = os.environ.get(
-            "TUSKER_MEDIA_QUALIFICATION_ENABLED", "0"
-        ).strip().lower()
-        if media_qualification_enabled not in {"0", "false", "no", "off"}:
-            from tusker_gateway.media_qualification import media_qualification_loop
-
-            app["media_qualification_task"] = asyncio.create_task(
-                media_qualification_loop(
-                    stop_event,
-                    base_url="http://127.0.0.1:8642",
-                    credential_rotators=app.get("credential_rotators"),
-                ),
-                name="media-qualification",
-            )
-            startup_log.info("media qualification task started")
         if app.get("config", {}).get("llm_stats_api_key"):
             from tusker_gateway.model_rankings import llm_stats_refresh_loop
 
@@ -612,17 +612,20 @@ def create_app() -> web.Application:
         stop_event = app.get("refresh_stop_event")
         if stop_event is not None:
             stop_event.set()
+        stopped_tasks: set[asyncio.Task[Any]] = set()
         for task_name in (
             "catalog_task",
             "capabilities_task",
+            "maintenance_task",
             "qualification_task",
             "media_qualification_task",
             "llm_stats_task",
             "retention_task",
         ):
             task = app.get(task_name)
-            if task is None:
+            if task is None or task in stopped_tasks:
                 continue
+            stopped_tasks.add(task)
             try:
                 await asyncio.wait_for(task, timeout=5.0)
             except (asyncio.TimeoutError, asyncio.CancelledError):
