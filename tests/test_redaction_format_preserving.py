@@ -132,6 +132,54 @@ def test_wrong_key_and_modified_alias_do_not_restore() -> None:
     assert t.restore_text(mutated) == mutated
 
 
+def test_valid_alias_is_not_resealed() -> None:
+    t = tokenizer()
+    alias = t.tokenize_text(EMAIL)
+    assert t.tokenize_text(alias) == alias
+    assert t.restore_text(alias) == EMAIL
+
+
+def test_dot_merged_alias_restores() -> None:
+    # A multi-label alias (ciphertext > 63 base32 chars) whose interior dots
+    # the model dropped still restores: email_restore strips dots before
+    # decoding, and the relaxed matcher accepts the resulting long label.
+    t = tokenizer()
+    original = "m" * 40 + chr(64) + "example.test"
+    alias = t.tokenize_text(original)
+    body = alias[len("u@") : -len(".redact.invalid")]
+    assert "." in body  # multiple ciphertext labels
+    merged = "u@" + body.replace(".", "") + ".redact.invalid"
+    assert len(merged.split("@", 1)[1].split(".")[0]) > 63
+    assert t.restore_text(merged) == original
+
+
+def test_dot_repartitioned_alias_restores() -> None:
+    # A model that reflows the same ciphertext into differently sized labels
+    # (including one over the 63-character generator width) still restores.
+    t = tokenizer()
+    original = "m" * 40 + chr(64) + "example.test"
+    alias = t.tokenize_text(original)
+    body = alias[len("u@") : -len(".redact.invalid")].replace(".", "")
+    repartitioned = "u@" + body[:70] + "." + body[70:] + ".redact.invalid"
+    assert t.restore_text(repartitioned) == original
+
+
+def test_malformed_reserved_alias_is_preserved_and_logged(caplog) -> None:
+    t = tokenizer()
+    with caplog.at_level("WARNING", logger="tusker_gateway.redaction"):
+        malformed = "u@" + "a" * 64 + ".redact.invalid"
+        assert t.tokenize_text(malformed) == malformed
+        assert t.restore_text(malformed) == malformed
+    assert "redaction_broken_alias" in caplog.text
+
+
+def test_ordinary_email_is_still_redacted() -> None:
+    t = tokenizer()
+    ordinary = "someone" + chr(64) + "corp.example"
+    sealed = t.tokenize_text(ordinary)
+    assert sealed != ordinary
+    assert "redact.invalid" in sealed or "[TUSKER:email:" in sealed
+
 def test_legacy_mode_remains_default() -> None:
     t = Tokenizer(KEY, RedactionRuleSet())
     assert t.tokenize_text(EMAIL).startswith("[TUSKER:email:")

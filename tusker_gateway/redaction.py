@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass, field
@@ -59,7 +60,15 @@ TOKEN_TYPE_CC = "card"
 TOKEN_TYPE_KEY = "key"
 TOKEN_TYPE_TEXT = "text"
 _EMAIL_ALIAS_RE = re.compile(
-    r"(?<![A-Za-z0-9._%+-])u@((?:[a-z2-7]{1,63}\.)+)redact\.invalid"
+    r"(?<![A-Za-z0-9._%+-])u@((?:[a-z2-7]{1,255}\.)+)redact\.invalid"
+    r"(?![A-Za-z0-9.-])",
+    re.IGNORECASE,
+)
+# Reserve the alias namespace even when an upstream model has reformatted or
+# truncated a payload. Invalid aliases cannot be restored, but must not be
+# repeatedly re-sealed as fresh email addresses on subsequent turns.
+_EMAIL_ALIAS_SHAPE_RE = re.compile(
+    r"(?<![A-Za-z0-9._%+-])u@[a-z2-7.]+redact\.invalid"
     r"(?![A-Za-z0-9.-])",
     re.IGNORECASE,
 )
@@ -254,6 +263,29 @@ class Tokenizer:
 
         return _KEY_ALIAS_RE.sub(key_restore, _EMAIL_ALIAS_RE.sub(email_restore, text))
 
+    def _email_alias_status(self, value: str) -> str:
+        """Classify an alias-shaped email as valid, malformed, or ordinary."""
+        if not _EMAIL_ALIAS_SHAPE_RE.fullmatch(value):
+            return "ordinary"
+        match = _EMAIL_ALIAS_RE.fullmatch(value)
+        if match is None:
+            return "malformed"
+        try:
+            b32 = match.group(1).replace(".", "").upper()
+            raw = base64.b32decode(b32 + "=" * (-len(b32) % 8))
+            core = _B64URL(raw).rstrip(b"=").decode("ascii")
+        except (ValueError, UnicodeError):
+            logging.getLogger(__name__).warning(
+                "redaction_broken_alias type=email reason=payload_decode_failed"
+            )
+            return "malformed"
+        if self._open(TOKEN_TYPE_EMAIL, core) is not None:
+            return "valid"
+        logging.getLogger(__name__).warning(
+            "redaction_broken_alias type=email reason=authentication_failed"
+        )
+        return "malformed"
+
     def tokenize_text(self, text: str) -> str:
         if not isinstance(text, str) or not text:
             return text
@@ -270,7 +302,7 @@ class Tokenizer:
             out = _EMAIL_RE.sub(
                 lambda m: (
                     m.group(0)
-                    if _EMAIL_ALIAS_RE.fullmatch(m.group(0))
+                    if self._email_alias_status(m.group(0)) != "ordinary"
                     else self._alias(m.group(0), TOKEN_TYPE_EMAIL)
                     if self.rules.format_preserving_aliases
                     else self._seal(m.group(0), TOKEN_TYPE_EMAIL)
