@@ -223,6 +223,55 @@ async def test_quarantined_routes_send_no_further_probe_http(monkeypatch, tmp_pa
         await server.close()
 
 
+@pytest.mark.asyncio
+async def test_auth_failed_probe_does_not_abort_structured_cycle(monkeypatch, tmp_path):
+    from tusker_gateway.cooldown import clear_permanently_failed, is_permanently_failed
+
+    manager = PoolManager(_structured_config(tmp_path, [
+        {"provider": "synthetic", "model": "auth-bad"},
+        {"provider": "synthetic", "model": "healthy"},
+    ]))
+    monkeypatch.setenv("API_KEYS", "gateway-key")
+    clear_permanently_failed("synthetic", "auth-bad")
+    probed = []
+
+    async def handler(request):
+        payload = await request.json()
+        probed.append(payload["model"])
+        if payload["model"] == "synthetic::auth-bad":
+            return web.json_response({"error": "unauthorized"}, status=401)
+        return web.json_response({
+            "choices": [{"message": {"content": '{"ok": true}'}}],
+        })
+
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", handler)
+    server = TestServer(app)
+    await server.start_server()
+    try:
+        results = await run_structured_qualification(
+            manager=manager,
+            base_url=str(server.make_url("")),
+            force=True,
+            catalog_registry=CatalogRegistry(),
+        )
+        assert probed == ["synthetic::auth-bad", "synthetic::healthy"]
+        by_model = {result["model"]: result for result in results}
+        assert by_model["auth-bad"]["status"] == "auth_failed"
+        assert by_model["auth-bad"]["failure_class"] == "auth"
+        assert by_model["healthy"]["status"] == "passed"
+        record = manager._model_capability_db.get(
+            "synthetic", "auth-bad", "structured_output",
+        )
+        assert record is not None
+        assert record.status == "unavailable"
+        assert record.failure_class == "auth"
+        assert is_permanently_failed("synthetic", "auth-bad")
+    finally:
+        await server.close()
+        clear_permanently_failed("synthetic", "auth-bad")
+
+
 @pytest.mark.parametrize("persistent", [False, True])
 def test_qualified_count_zero_when_all_fresh_passes_cooled(tmp_path, persistent):
     manager = PoolManager(_structured_config(tmp_path, [
