@@ -305,7 +305,8 @@ class Tokenizer:
             out = _EMAIL_RE.sub(
                 lambda m: (
                     m.group(0)
-                    if self._email_alias_status(m.group(0)) != "ordinary"
+                    if self.rules.format_preserving_aliases
+                    and self._email_alias_status(m.group(0)) != "ordinary"
                     else self._alias(m.group(0), TOKEN_TYPE_EMAIL)
                     if self.rules.format_preserving_aliases
                     else self._seal(m.group(0), TOKEN_TYPE_EMAIL)
