@@ -269,6 +269,9 @@ class Tokenizer:
             return "ordinary"
         match = _EMAIL_ALIAS_RE.fullmatch(value)
         if match is None:
+            logging.getLogger(__name__).warning(
+                "redaction_broken_alias type=email reason=invalid_shape"
+            )
             return "malformed"
         try:
             b32 = match.group(1).replace(".", "").upper()

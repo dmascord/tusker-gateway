@@ -170,15 +170,28 @@ def test_malformed_reserved_alias_is_preserved_and_logged(caplog) -> None:
         malformed = "u@" + "a" * 64 + ".redact.invalid"
         assert t.tokenize_text(malformed) == malformed
         assert t.restore_text(malformed) == malformed
-    assert "redaction_broken_alias" in caplog.text
+    assert "reason=authentication_failed" in caplog.text
 
 
-def test_ordinary_email_is_still_redacted() -> None:
+def test_invalid_shape_reserved_alias_is_preserved_and_logged(caplog) -> None:
+    # A label longer than the authenticated matcher's 255-character bound is
+    # still a reserved alias shape but can never be a valid alias. It must
+    # stay verbatim, never re-sealed, and the reason must be logged.
+    t = tokenizer()
+    with caplog.at_level("WARNING", logger="tusker_gateway.redaction"):
+        malformed = "u@" + "a" * 256 + ".redact.invalid"
+        assert t.tokenize_text(malformed) == malformed
+        assert t.restore_text(malformed) == malformed
+    assert "reason=invalid_shape" in caplog.text
+
+
+def test_ordinary_email_is_still_redacted_and_reversible() -> None:
     t = tokenizer()
     ordinary = "someone" + chr(64) + "corp.example"
     sealed = t.tokenize_text(ordinary)
     assert sealed != ordinary
-    assert "redact.invalid" in sealed or "[TUSKER:email:" in sealed
+    assert ordinary not in sealed
+    assert t.restore_text(sealed) == ordinary
 
 def test_legacy_mode_remains_default() -> None:
     t = Tokenizer(KEY, RedactionRuleSet())
