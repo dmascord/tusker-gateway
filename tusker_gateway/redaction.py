@@ -64,11 +64,15 @@ _EMAIL_ALIAS_RE = re.compile(
     r"(?![A-Za-z0-9.-])",
     re.IGNORECASE,
 )
-# Reserve the alias namespace even when an upstream model has reformatted or
-# truncated a payload. Invalid aliases cannot be restored, but must not be
-# repeatedly re-sealed as fresh email addresses on subsequent turns.
+# Reserve the alias namespace even when an upstream model has reformatted,
+# truncated, or mistyped a payload (for example, introducing a digit outside
+# the base32 alphabet). Invalid aliases cannot be restored, but must not be
+# repeatedly re-sealed as fresh email addresses on subsequent turns. The whole
+# ``redact.invalid`` domain is reserved, so match any local part rather than
+# only the generator's ``u@`` prefix.
 _EMAIL_ALIAS_SHAPE_RE = re.compile(
-    r"(?<![A-Za-z0-9._%+-])u@[a-z2-7.]+redact\.invalid"
+    r"(?<![A-Za-z0-9._%+-])"
+    r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.redact\.invalid"
     r"(?![A-Za-z0-9.-])",
     re.IGNORECASE,
 )
@@ -242,16 +246,42 @@ class Tokenizer:
                 return prefix + "z" + core
         return self._seal(value, kind)
 
+    def _log_broken_email_alias(self, reason: str) -> None:
+        logging.getLogger(__name__).warning(
+            "redaction_broken_alias type=email reason=%s", reason
+        )
+
+    def _open_email_alias(self, value: str) -> tuple[str | None, str | None]:
+        """Return ``(plaintext, failure_reason)`` for an alias-shaped email.
+
+        An ordinary (non-reserved) email returns ``(None, None)``. A reserved
+        alias either decrypts to its plaintext or yields a diagnostics reason
+        without exposing the payload.
+        """
+        if not _EMAIL_ALIAS_SHAPE_RE.fullmatch(value):
+            return None, None
+        match = _EMAIL_ALIAS_RE.fullmatch(value)
+        if match is None:
+            return None, "invalid_shape"
+        try:
+            b32 = match.group(1).replace(".", "").upper()
+            raw = base64.b32decode(b32 + "=" * (-len(b32) % 8))
+            core = _B64URL(raw).rstrip(b"=").decode("ascii")
+        except (ValueError, UnicodeError):
+            return None, "payload_decode_failed"
+        plaintext = self._open(TOKEN_TYPE_EMAIL, core)
+        if plaintext is None:
+            return None, "authentication_failed"
+        return plaintext, None
+
     def _restore_aliases(self, text: str, emit: Any) -> str:
         def email_restore(match: re.Match[str]) -> str:
-            try:
-                b32 = match.group(1).replace(".", "").upper()
-                raw = base64.b32decode(b32 + "=" * (-len(b32) % 8))
-                core = _B64URL(raw).rstrip(b"=").decode("ascii")
-                value = self._open(TOKEN_TYPE_EMAIL, core)
-            except (ValueError, UnicodeError):
-                value = None
-            return emit(value) if value is not None else match.group(0)
+            value, reason = self._open_email_alias(match.group(0))
+            if value is not None:
+                return emit(value)
+            if reason is not None:
+                self._log_broken_email_alias(reason)
+            return match.group(0)
 
         def key_restore(match: re.Match[str]) -> str:
             value = self._open(TOKEN_TYPE_KEY, match.group(2)[1:])
@@ -261,33 +291,15 @@ class Tokenizer:
                 else match.group(0)
             )
 
-        return _KEY_ALIAS_RE.sub(key_restore, _EMAIL_ALIAS_RE.sub(email_restore, text))
+        return _KEY_ALIAS_RE.sub(key_restore, _EMAIL_ALIAS_SHAPE_RE.sub(email_restore, text))
 
     def _email_alias_status(self, value: str) -> str:
         """Classify an alias-shaped email as valid, malformed, or ordinary."""
-        if not _EMAIL_ALIAS_SHAPE_RE.fullmatch(value):
-            return "ordinary"
-        match = _EMAIL_ALIAS_RE.fullmatch(value)
-        if match is None:
-            logging.getLogger(__name__).warning(
-                "redaction_broken_alias type=email reason=invalid_shape"
-            )
+        plaintext, reason = self._open_email_alias(value)
+        if reason is not None:
+            self._log_broken_email_alias(reason)
             return "malformed"
-        try:
-            b32 = match.group(1).replace(".", "").upper()
-            raw = base64.b32decode(b32 + "=" * (-len(b32) % 8))
-            core = _B64URL(raw).rstrip(b"=").decode("ascii")
-        except (ValueError, UnicodeError):
-            logging.getLogger(__name__).warning(
-                "redaction_broken_alias type=email reason=payload_decode_failed"
-            )
-            return "malformed"
-        if self._open(TOKEN_TYPE_EMAIL, core) is not None:
-            return "valid"
-        logging.getLogger(__name__).warning(
-            "redaction_broken_alias type=email reason=authentication_failed"
-        )
-        return "malformed"
+        return "valid" if plaintext is not None else "ordinary"
 
     def tokenize_text(self, text: str) -> str:
         if not isinstance(text, str) or not text:
@@ -452,9 +464,8 @@ class _BufferedRestorer:
         if app_check_tail is not None:
             safe = min(safe, app_check_tail.start())
         email_tail = re.search(
-            r"(?<![A-Za-z0-9._%+-])u@[A-Za-z2-7.]*$",
+            r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]*$",
             self._pending,
-            re.IGNORECASE,
         )
         if email_tail is not None:
             safe = min(safe, email_tail.start())

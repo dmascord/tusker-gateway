@@ -185,6 +185,69 @@ def test_invalid_shape_reserved_alias_is_preserved_and_logged(caplog) -> None:
     assert "reason=invalid_shape" in caplog.text
 
 
+def test_non_base32_digit_in_reserved_alias_is_preserved_and_logged(caplog) -> None:
+    # A model mistyped one base32 character ('8') into a generated alias.
+    # The reserved domain still marks it as ours: preserve instead of sealing
+    # it as a fresh ordinary email on replay, and classify as malformed.
+    t = tokenizer()
+    malformed = (
+        "u@8kkthgffyetuimr7sbd7o4ejfjyqbmuyhykxyccxkxfimcvdvh3v3x3kkg8gbb"
+        ".redact.invalid"
+    )
+    with caplog.at_level("WARNING", logger="tusker_gateway.redaction"):
+        assert t.tokenize_text(malformed) == malformed
+        assert t.restore_text(malformed) == malformed
+    assert "redaction_broken_alias type=email reason=invalid_shape" in caplog.text
+
+
+def test_mutated_local_part_reserved_alias_is_preserved(caplog) -> None:
+    t = tokenizer()
+    alias = t.tokenize_text(EMAIL)
+    mutated = alias.replace("u@", "x@", 1)
+    with caplog.at_level("WARNING", logger="tusker_gateway.redaction"):
+        assert t.tokenize_text(mutated) == mutated
+        assert t.restore_text(mutated) == mutated
+    assert "reason=invalid_shape" in caplog.text
+
+
+def test_truncated_ciphertext_alias_logs_on_restore(caplog) -> None:
+    # Model output containing a broken valid-alphabet alias must leave a
+    # diagnostic on the response restore path too, not only when an eventual
+    # replay is tokenized on request ingress.
+    t = tokenizer()
+    truncated = (
+        "u@ag3osrdb6c2zfkw7zbz3he77i4x6jhwrjm5taj7c4c6gi3semrs5avbqrkclh"
+        ".redact.invalid"
+    )
+    with caplog.at_level("WARNING", logger="tusker_gateway.redaction"):
+        assert t.restore_text(truncated) == truncated
+    assert "redaction_broken_alias type=email reason=authentication_failed" in caplog.text
+
+
+def test_valid_alias_restore_does_not_log_broken_alias(caplog) -> None:
+    t = tokenizer()
+    alias = t.tokenize_text(EMAIL)
+    with caplog.at_level("WARNING", logger="tusker_gateway.redaction"):
+        assert t.restore_text(alias) == EMAIL
+    assert "redaction_broken_alias" not in caplog.text
+
+
+def test_streamed_malformed_reserved_alias_is_preserved_and_logged(caplog) -> None:
+    t = tokenizer()
+    malformed = (
+        "u@8kkthgffyetuimr7sbd7o4ejfjyqbmuyhykxyccxkxfimcvdvh3v3x3kkg8gbb"
+        ".redact.invalid"
+    )
+    restorer = _BufferedRestorer(t)
+    with caplog.at_level("WARNING", logger="tusker_gateway.redaction"):
+        actual = "".join(
+            restorer.feed(malformed[index : index + 5])
+            for index in range(0, len(malformed), 5)
+        ) + restorer.flush()
+    assert actual == malformed
+    assert "redaction_broken_alias type=email reason=invalid_shape" in caplog.text
+
+
 def test_ordinary_email_is_still_redacted_and_reversible() -> None:
     t = tokenizer()
     ordinary = "someone" + chr(64) + "corp.example"
