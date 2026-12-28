@@ -1,0 +1,155 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tusker-muse-worker
+  namespace: hermes
+  labels:
+    app: tusker-muse-worker
+  annotations:
+    tusker.net.au/commit: c971df3ca415e5a7e70b9cc35a4bcc4060cbe71d
+    tusker.net.au/image-tag: swarm-alpine-c971df3ca415e5a7e70b9cc35a4bcc4060cbe71d
+    tusker.net.au/image-digest: sha256:317ec53d34567463b97cf594fc0336497f792f9d8e9ea84e7f47c83b12857a23
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: tusker-muse-worker
+  template:
+    metadata:
+      labels:
+        app: tusker-muse-worker
+    spec:
+      nodeSelector:
+        feature.node.kubernetes.io/cpu-cpuid.AVX2: "true"
+      securityContext:
+        fsGroup: 65534
+        fsGroupChangePolicy: OnRootMismatch
+      containers:
+      - name: tusker-muse-worker
+        image: registry.tusker.net.au:5000/tusker-gateway@sha256:317ec53d34567463b97cf594fc0336497f792f9d8e9ea84e7f47c83b12857a23
+        imagePullPolicy: Always
+        command: ["tini", "--", "python", "-m", "tusker_gateway.worker"]
+        envFrom:
+        - secretRef:
+            name: tusker-env-vault
+        env:
+        - name: MODEL_NAME
+          value: tusker-muse-worker
+        - name: HOME
+          value: /home/tusker
+        - name: PYTHONUNBUFFERED
+          value: '1'
+        - name: PYTHONDONTWRITEBYTECODE
+          value: '1'
+        - name: TUSKER_WORKER_MODE
+          value: '1'
+        - name: TUSKER_WORKER_PORT
+          value: '8643'
+        - name: TUSKER_MUSE_CODE_ENABLED
+          value: 'true'
+        - name: TUSKER_CLAUDE_CODE_ENABLED
+          value: 'false'
+        - name: TUSKER_OPENCODE_CLI_ENABLED
+          value: 'false'
+        - name: TUSKER_LOG_LEVEL
+          value: 'INFO'
+        # The Muse Code CLI reads its login from
+        # ${MUSE_CLI_HOME}/.config/muse/auth.json.
+        - name: MUSE_CLI_HOME
+          value: /home/tusker
+        ports:
+        - containerPort: 8643
+          name: http
+          protocol: TCP
+        volumeMounts:
+        - mountPath: /home/tusker/.config/muse
+          name: muse-home
+        resources:
+          requests:
+            memory: 1Gi
+            cpu: 500m
+          limits:
+            memory: 3Gi
+            ephemeral-storage: 4Gi
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8643
+          periodSeconds: 30
+          timeoutSeconds: 3
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8643
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 6
+      # The Muse Code CLI keeps its credentials in
+      # ~/.config/muse/auth.json. With pod-local emptyDir that file would
+      # be empty on every restart, so seed it from a Secret into the same
+      # writable emptyDir the CLI uses.
+      # Placed AFTER `containers` so pin-manifest.py rewrites the main image.
+      initContainers:
+      - name: seed-muse-credentials
+        # Same image as the Claude worker's credential seeder: it only needs
+        # a shell plus cp/chmod/chown. pin-manifest.py rewrites the MAIN
+        # container image only (it is the first match), so this digest stays.
+        image: registry.tusker.net.au:5000/tusker-gateway@sha256:d7a5c0d44bbe8477e443752312f1486d0155a4ef4a48bf2b0b8bc884ed0ec731
+        securityContext:
+          runAsUser: 0
+        command: ["sh", "-c"]
+        args:
+        - |
+          set -e
+          mkdir -p /home/tusker/.config/muse
+          cp /etc/muse-credentials/auth.json /home/tusker/.config/muse/auth.json
+          chmod 600 /home/tusker/.config/muse/auth.json
+          chown 65534:65534 /home/tusker/.config/muse/auth.json
+        volumeMounts:
+        - name: muse-home
+          mountPath: /home/tusker/.config/muse
+        - name: muse-credentials
+          mountPath: /etc/muse-credentials
+          readOnly: true
+      volumes:
+      - name: muse-home
+        emptyDir: {}
+      - name: muse-credentials
+        secret:
+          secretName: muse-cli-credentials
+          defaultMode: 0600
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tusker-muse-worker
+  namespace: hermes
+spec:
+  selector:
+    app: tusker-muse-worker
+  ports:
+  - name: http
+    port: 8643
+    targetPort: 8643
+    protocol: TCP
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-tusker-gateway-to-muse-worker
+  namespace: hermes
+spec:
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: tusker-gateway
+    ports:
+    - port: 8643
+      protocol: TCP
+  podSelector:
+    matchLabels:
+      app: tusker-muse-worker
+  policyTypes:
+  - Ingress

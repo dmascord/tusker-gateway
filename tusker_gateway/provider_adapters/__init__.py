@@ -56,8 +56,9 @@ def _register_builtins() -> None:
         or os.environ.get("TUSKER_CLI_WORKER_URL")
         or ""
     ).strip()
+    muse_url = os.environ.get("TUSKER_MUSE_WORKER_URL", "").strip()
 
-    if opencode_url or claude_url:
+    if opencode_url or claude_url or muse_url:
         # Delegate process-backed CLI providers to dedicated worker pods so
         # their memory does not land in the gateway container. Each provider
         # may point at its own worker URL; a missing URL leaves that provider
@@ -72,6 +73,10 @@ def _register_builtins() -> None:
             provider_adapters.register(
                 "claude-code-cli", RemoteCLIAdapter("claude-code-cli", claude_url)
             )
+        if muse_url:
+            provider_adapters.register(
+                "muse-code-cli", RemoteCLIAdapter("muse-code-cli", muse_url)
+            )
     else:
         # In-process mode (local dev or a worker pod serving one CLI). Register
         # an adapter unless its CLI is explicitly disabled. Defaulting to
@@ -85,6 +90,7 @@ def _register_builtins() -> None:
 
         opencode_enabled = _enabled("TUSKER_OPENCODE_CLI_ENABLED")
         claude_enabled = _enabled("TUSKER_CLAUDE_CODE_ENABLED")
+        muse_enabled = _enabled("TUSKER_MUSE_CODE_ENABLED")
         if opencode_enabled:
             from tusker_gateway.provider_adapters.opencode_cli import OpenCodeCLIAdapter
 
@@ -93,6 +99,10 @@ def _register_builtins() -> None:
             from tusker_gateway.provider_adapters.claude_code import ClaudeCodeCLIAdapter
 
             provider_adapters.register("claude-code-cli", ClaudeCodeCLIAdapter())
+        if muse_enabled:
+            from tusker_gateway.provider_adapters.muse_code import MuseCodeCLIAdapter
+
+            provider_adapters.register("muse-code-cli", MuseCodeCLIAdapter())
 
 
 

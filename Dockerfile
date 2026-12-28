@@ -5,6 +5,8 @@ FROM node:22-bookworm-slim AS cli-tools
 
 ARG CLAUDE_CODE_CLI_VERSION=2.1.332
 ARG OPENCODE_CLI_VERSION=2.4.2
+ARG MUSE_CODE_VERSION=1.5.5-R11585.1
+ARG MUSE_CODE_SHA256=cd34211ca3e22a1847108c0ea2631a54f5e682b5c4ccda2312443685cde409af
 
 # The kilo CLI was retired (2026-11-30): the kilo routes in the code and swarm
 # pools are served by the kilo HTTP provider (api.kilo.ai/api/openrouter), not
@@ -20,7 +22,11 @@ RUN npm install --global --no-audit --no-fund \
  && cp "/usr/local/lib/node_modules/@opencode/cli/node_modules/@opencode/cli-linux-${cli_arch}/bin/opencode" /opt/provider-cli/opencode \
  && chmod 0755 /opt/provider-cli/* \
  && /opt/provider-cli/claude --version \
- && /opt/provider-cli/opencode --version
+ && /opt/provider-cli/opencode --version \
+ && node -e "const{writeFileSync}=require('fs');fetch('https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=${MUSE_CODE_VERSION}&file=muse-x86-linux').then(r=>{if(!r.ok)throw new Error('muse download failed: '+r.status);return r.arrayBuffer()}).then(b=>writeFileSync('/opt/provider-cli/muse',Buffer.from(b)))" \
+ && echo "${MUSE_CODE_SHA256}  /opt/provider-cli/muse" | sha256sum -c - \
+ && chmod 0755 /opt/provider-cli/muse \
+ && /opt/provider-cli/muse --version
 
 FROM python:3.11-slim
 

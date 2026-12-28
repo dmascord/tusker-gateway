@@ -18,7 +18,12 @@ logger = logging.getLogger(__name__)
 # Models that have produced unsafe/high-impact tool plans are denied before
 # pool selection. Keep this small and explicit; operators can extend it with
 # TUSKER_BLACKLISTED_MODELS using provider/model glob patterns.
-BUILTIN_BLACKLISTED_MODELS: tuple[str, ...] = ()
+# ``meta/*`` is the pay-per-token direct Meta Model API (api.meta.ai).
+# Muse Ember must be served only through subscription routes
+# (commandcode/kilo/opencode-go free Muse slugs) so a direct key can never
+# be billed; this also keeps stale DB rows and explicit client routes from
+# resurrecting the direct route.
+BUILTIN_BLACKLISTED_MODELS: tuple[str, ...] = ("meta/*",)
 BUILTIN_GREYLISTED_MODELS = ()
 DEFAULT_TRUSTED_ACTION_MODELS = (
     "openai-codex/*",
@@ -377,6 +382,8 @@ def load_config() -> dict[str, Any]:
         "kilo": ["KILO_CODE_API_KEY", "KILO_API_KEY"],
         "commandcode": ["COMMAND_CODE_API_KEY"],
         "meta": ["META_AI_API_KEY"],
+        "muse-subscription": ["MUSE_SUBSCRIPTION_API_KEY"],
+        "muse-code-cli": [],
         "workers-ai": ["CF_API_TOKEN"],
         "github-copilot": ["GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN"],
         "github-copilot-enterprise": ["GITHUB_COPILOT_ENTERPRISE_TOKEN"],
@@ -649,6 +656,17 @@ DEFAULT_PROVIDER_REGISTRY: dict[str, ProviderConfig] = {
         auth_type="local",
         zdr_ok=False,
     ),
+    # Official Muse Code CLI, backed by the subscription OAuth credential.
+    # Requests run through a dedicated worker process; the gateway never sends
+    # the subscription credential to Meta directly.
+    "muse-code-cli": ProviderConfig(
+        "muse-code-cli",
+        "local",
+        "muse-code://local",
+        "/chat/completions",
+        auth_type="local",
+        zdr_ok=False,
+    ),
     # Kilo Gateway's OpenRouter-compatible API. Free-tier models are
     # anonymously accessible; an optional KILO_CODE_API_KEY or KILO_API_KEY
     # is still forwarded when configured for authenticated routes.
@@ -820,6 +838,8 @@ DEFAULT_PROVIDER_REGISTRY: dict[str, ProviderConfig] = {
     # mode only ("your content is not used to train Meta models"), but
     # ZDR is not explicitly enabled for meta yet, so zdr_ok=False keeps
     # it out of the privacy pool until the operator opts in.
+    # NOTE: the direct ``meta`` provider is pay-per-token and is denied by
+    # BUILTIN_BLACKLISTED_MODELS (``meta/*``) — subscription-only Muse.
     # https://dev.meta.ai/docs/muse-ember
     "meta": ProviderConfig(
         "meta",
@@ -827,6 +847,23 @@ DEFAULT_PROVIDER_REGISTRY: dict[str, ProviderConfig] = {
         "https://api.meta.ai/v1",
         "/chat/completions",
         auth_env="META_AI_API_KEY",
+        models_path="/models",
+        zdr_ok=False,
+    ),
+    # Muse Code subscription (flat monthly, e.g. Everyday $5). The
+    # subscription key (``LLM|…``) is minted by Muse Code CLI onboarding and
+    # is intended for the genuine Muse Code client. The raw Responses endpoint
+    # accepts text and MCP-namespaced tool calls, but reserved Muse Code agent
+    # tool names receive ``client_attestation_denied`` outside the CLI. The
+    # gateway therefore keeps this provider disabled until the CLI worker
+    # adapter is wired. Auth via MUSE_SUBSCRIPTION_API_KEY. Not ZDR:
+    # subscription defaults to Contributor mode, so keep it out of privacy.
+    "muse-subscription": ProviderConfig(
+        "muse-subscription",
+        "bearer",
+        "https://api.meta.ai/v1",
+        "/responses",
+        auth_env="MUSE_SUBSCRIPTION_API_KEY",
         models_path="/models",
         zdr_ok=False,
     ),
@@ -1047,18 +1084,33 @@ def _load_pools() -> dict[str, PoolConfig]:
                     "input_modalities": ["text", "image"],
                 },
                 {"provider": "arcee", "model": "trinity-mini", "input_modalities": ["text"]},
-                # Muse Ember 1.1: 1M context, text+image+video+audio input,
-                # $0.07/$0.35 per 1M. Standard-mode only (no training on
-                # content); held out of the privacy pool until ZDR is
-                # enabled deliberately. Catalog discovery would omit it:
-                # Meta publishes no per-row pricing, and an unpriced entry
-                # cannot enter a cheap pool.
+                # The Muse Code CLI worker draws the Muse Code subscription
+                # allowance, so its routes are subscription-backed too.
                 {
-                    "provider": "meta",
+                    "provider": "muse-code-cli",
                     "model": "muse-ember-1.1",
                     "input_modalities": ["text", "image"],
-                    "context_window": 1048576,
                 },
+                {
+                    "provider": "muse-code-cli",
+                    "model": "muse-spark-1.3",
+                    "input_modalities": ["text", "image"],
+                },
+                # Muse is served via subscription-backed routes only:
+                # commandcode/kilo/opencode-go free Muse slugs discovered
+                # through their authenticated catalogs, plus the
+                # ``muse-code-cli`` worker, which drives the official Muse
+                # Code CLI and therefore draws the Muse Code subscription
+                # allowance. The direct Meta Model API (``meta`` provider) is
+                # pay-per-token and is denied by BUILTIN_BLACKLISTED_MODELS
+                # (``meta/*``) so a pay-as-you-go META_AI_API_KEY can never be
+                # billed. The Muse Code flat subscription cannot serve raw
+                # API calls: Meta attestation-gates the ``LLM|…`` subscription
+                # key per tool surface (any request whose tool surface
+                # matches Muse Code's reserved names — bash/shell/search — is
+                # refused with ``client_attestation_denied`` for non-CLI
+                # clients), so the subscription is usable only through the
+                # Muse Code CLI.
             ],
             fallback_pools=("premium", "swarm"),
             auto_catalog=True,
@@ -1079,7 +1131,6 @@ def _load_pools() -> dict[str, PoolConfig]:
                     "google",
                     "cerebras",
                     "commandcode",
-                    "meta",
                 )
             ),
         )

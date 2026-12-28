@@ -6,9 +6,9 @@ metadata:
   labels:
     app: tusker-gateway
   annotations:
-    tusker.net.au/commit: f62565bb4b3a5ea73577da661485d551e77d3998
-    tusker.net.au/image-tag: swarm-alpine-f62565bb4b3a5ea73577da661485d551e77d3998
-    tusker.net.au/image-digest: sha256:99e0c270ac0bf94c50ed8a82c24611695a3198f5bce6d1a57186c7bb9c44e131
+    tusker.net.au/commit: c971df3ca415e5a7e70b9cc35a4bcc4060cbe71d
+    tusker.net.au/image-tag: swarm-alpine-c971df3ca415e5a7e70b9cc35a4bcc4060cbe71d
+    tusker.net.au/image-digest: sha256:317ec53d34567463b97cf594fc0336497f792f9d8e9ea84e7f47c83b12857a23
 spec:
   # Two replicas are safe now that the Codex refresh sequence holds a
   # PostgreSQL advisory lock (see oauth_refresh_lock.py) and all state is in
@@ -38,7 +38,7 @@ spec:
       terminationGracePeriodSeconds: 90
       containers:
       - name: tusker-gateway
-        image: registry.tusker.net.au:5000/tusker-gateway@sha256:99e0c270ac0bf94c50ed8a82c24611695a3198f5bce6d1a57186c7bb9c44e131
+        image: registry.tusker.net.au:5000/tusker-gateway@sha256:317ec53d34567463b97cf594fc0336497f792f9d8e9ea84e7f47c83b12857a23
         imagePullPolicy: Always
         envFrom:
         - secretRef:
@@ -62,6 +62,13 @@ spec:
           value: 'http://tusker-opencode-worker.hermes.svc.cluster.local:8643'
         - name: TUSKER_CLAUDE_WORKER_URL
           value: 'http://tusker-claude-worker.hermes.svc.cluster.local:8643'
+        # The Muse Code CLI worker runs the official Muse binary, which draws
+        # the Muse Code subscription allowance. The gateway never holds the
+        # subscription credential: the worker pod owns it.
+        - name: TUSKER_MUSE_WORKER_URL
+          value: 'http://tusker-muse-worker.hermes.svc.cluster.local:8643'
+        - name: TUSKER_MUSE_CODE_ENABLED
+          value: 'false'
         # Keep one OpenCode server alive so requests do not each pay a private
         # server start (~6s). The server is released after the idle window, so a
         # long window is the point: it costs ~160MiB resident while warm, and a
@@ -190,13 +197,20 @@ spec:
           value: arcee,arliai,cohere,openai,cerebras
         # These providers currently have no usable pool route. Keeping them
         # out of pool construction prevents repeated missing-key/quota noise.
+        # muse-subscription (the raw /v1/responses route) is disabled: Meta
+        # attestation-gates the subscription key against Muse Code's reserved
+        # agent-tool names, so gateway requests carrying an agent tool surface
+        # are refused (client_attestation_denied), and the subscription
+        # credential is licensed for the Muse Code client only. The
+        # subscription is spent through the muse-code-cli worker instead.
+        # See docs/incidents/2026-12-28-muse-subscription-billing.md.
         - name: TUSKER_DISABLED_PROVIDERS
-          value: arcee,cohere,cerebras
+          value: arcee,cohere,cerebras,muse-subscription
         # Block explicit chat/Responses/Anthropic provider routes while the
         # upstream accounts are retired or unavailable. This fails fast with
         # provider_route_disabled instead of returning an upstream 502.
         - name: TUSKER_PASSTHROUGH_DISABLED_PROVIDERS
-          value: cerebras
+          value: cerebras,muse-subscription
         # Deny-list for upstream models that emit unsafe/high-impact tool
         # plans (xiaomi/mimo-v2.5 is greylisted for the tool-guard), plus
         # operator demotions for chronically slow routes. Multi-day p95s
@@ -229,7 +243,7 @@ spec:
           # authenticated catalog and failed every request. The free sibling
           # (kilo/meta/muse-ember-1.1:free) is qualified and stays in the
           # pool, so exclude only the paid slug.
-          value: ollama-cloud/minimax-m2.7,ollama-cloud/mistral-large-3:675b,ollama-cloud/nemotron-3-nano:30b,opencode-go/qwen3.6-plus,opencode-go/deepseek-v4-flash,groq/qwen/qwen3.6-27b,xiaomi/mimo-v2.5,kilo/meta/muse-ember-1.1
+          value: ollama-cloud/minimax-m2.7,ollama-cloud/mistral-large-3:675b,ollama-cloud/nemotron-3-nano:30b,opencode-go/qwen3.6-plus,opencode-go/deepseek-v4-flash,groq/qwen/qwen3.6-27b,xiaomi/mimo-v2.5,kilo/meta/muse-ember-1.1,meta/*
         - name: TUSKER_GREYLISTED_MODELS
           value: ''
         # Comma-separated provider/model globs allowed to emit direct
@@ -359,7 +373,7 @@ spec:
         - name: TUSKER_EMBED_LOCAL_LLM_DIMENSIONS
           value: '768'
         - name: TUSKER_POOL_CODE
-          value: '{"models":[{"provider":"minimax","model":"MiniMax-M3","input_modalities":["text","image"]},{"provider":"minimax","model":"MiniMax-M2.7","input_modalities":["text"]},{"provider":"minimax","model":"MiniMax-M2.7-highspeed","input_modalities":["text"]},{"provider":"minimax","model":"MiniMax-M2.5","input_modalities":["text"]},{"provider":"minimax","model":"MiniMax-M2.5-highspeed","input_modalities":["text"]},{"provider":"minimax","model":"MiniMax-M2.1","input_modalities":["text"]},{"provider":"minimax","model":"MiniMax-M2.1-highspeed","input_modalities":["text"]},{"provider":"minimax","model":"MiniMax-M2","input_modalities":["text"]},{"provider":"synthetic","model":"syn:large:text","input_modalities":["text"]},{"provider":"synthetic","model":"syn:small:text","input_modalities":["text"]},{"provider":"synthetic","model":"hf:thinkingmachines/Inkling-2-Mini","input_modalities":["text","image"]},{"provider":"groq","model":"openai/gpt-oss-20b","input_modalities":["text"]},{"provider":"zai","model":"glm-4.7"},{"provider":"openai-codex","model":"gpt-5.6-luna"},{"provider":"openai-codex","model":"gpt-6-luna"},{"provider":"github-copilot","model":"gpt-5.6-luna"},{"provider":"github-copilot-enterprise","model":"gpt-5.6-luna"},{"provider":"google","model":"gemini-3.5-flash","input_modalities":["text","image"]},{"provider":"google","model":"gemini-3.1-flash-lite","input_modalities":["text","image"]},{"provider":"google","model":"gemini-3.1-flash-lite-preview","input_modalities":["text","image"]},{"provider":"alibaba","model":"deepseek-v4-flash-0731","input_modalities":["text","image"]},{"provider":"zai","model":"glm-5.3-flash"},{"provider":"alibaba","model":"deepseek-v4-pro","input_modalities":["text","image"]},{"provider":"alibaba","model":"deepseek-v4.1-flash","input_modalities":["text","image"]},{"provider":"alibaba","model":"qwen3.6-flash","input_modalities":["text","image"]},{"provider":"alibaba","model":"qwen3.7-plus","input_modalities":["text","image"]},{"provider":"alibaba","model":"qwen3.8-flash","input_modalities":["text","image"]},{"provider":"claude-code-cli","model":"sonnet","input_modalities":["text","image"]},{"provider":"opencode-cli","model":"big-pickle","input_modalities":["text"]},{"provider":"opencode-cli","model":"cat-jam-free","input_modalities":["text"]},{"provider":"opencode-cli","model":"longcat-2.5-preview-free","input_modalities":["text"]},{"provider":"opencode-cli","model":"mimo-v2.6-flash-free","input_modalities":["text"]},{"provider":"opencode-cli","model":"muse-spark-1.3-contributor-free","input_modalities":["text"]},{"provider":"opencode-cli","model":"nemotron-3.5-lightning-free","input_modalities":["text"]},{"provider":"opencode-cli","model":"space-bunny-free","input_modalities":["text"]},{"provider":"opencode-cli","model":"step-5-preview-free","input_modalities":["text"]},{"provider":"meta","model":"muse-ember-1.1","input_modalities":["text","image"]}],"fallback_pools":["premium","swarm"],"auto_catalog":true,"auto_catalog_providers":["minimax","synthetic","zai","openai-codex","github-copilot","github-copilot-enterprise","alibaba","opencode-go","workers-ai","ollama-cloud","groq","google","cerebras","opencode-cli","kilo","commandcode","meta"]}'
+          value: '{"models":[{"provider":"minimax","model":"MiniMax-M3","input_modalities":["text","image"]},{"provider":"minimax","model":"MiniMax-M2.7","input_modalities":["text"]},{"provider":"minimax","model":"MiniMax-M2.7-highspeed","input_modalities":["text"]},{"provider":"minimax","model":"MiniMax-M2.5","input_modalities":["text"]},{"provider":"minimax","model":"MiniMax-M2.5-highspeed","input_modalities":["text"]},{"provider":"minimax","model":"MiniMax-M2.1","input_modalities":["text"]},{"provider":"minimax","model":"MiniMax-M2.1-highspeed","input_modalities":["text"]},{"provider":"minimax","model":"MiniMax-M2","input_modalities":["text"]},{"provider":"synthetic","model":"syn:large:text","input_modalities":["text"]},{"provider":"synthetic","model":"syn:small:text","input_modalities":["text"]},{"provider":"synthetic","model":"hf:thinkingmachines/Inkling-2-Mini","input_modalities":["text","image"]},{"provider":"groq","model":"openai/gpt-oss-20b","input_modalities":["text"]},{"provider":"zai","model":"glm-4.7"},{"provider":"openai-codex","model":"gpt-5.6-luna"},{"provider":"openai-codex","model":"gpt-6-luna"},{"provider":"github-copilot","model":"gpt-5.6-luna"},{"provider":"github-copilot-enterprise","model":"gpt-5.6-luna"},{"provider":"google","model":"gemini-3.5-flash","input_modalities":["text","image"]},{"provider":"google","model":"gemini-3.1-flash-lite","input_modalities":["text","image"]},{"provider":"google","model":"gemini-3.1-flash-lite-preview","input_modalities":["text","image"]},{"provider":"alibaba","model":"deepseek-v4-flash-0731","input_modalities":["text","image"]},{"provider":"zai","model":"glm-5.3-flash"},{"provider":"alibaba","model":"deepseek-v4-pro","input_modalities":["text","image"]},{"provider":"alibaba","model":"deepseek-v4.1-flash","input_modalities":["text","image"]},{"provider":"alibaba","model":"qwen3.6-flash","input_modalities":["text","image"]},{"provider":"alibaba","model":"qwen3.7-plus","input_modalities":["text","image"]},{"provider":"alibaba","model":"qwen3.8-flash","input_modalities":["text","image"]},{"provider":"claude-code-cli","model":"sonnet","input_modalities":["text","image"]},{"provider":"opencode-cli","model":"big-pickle","input_modalities":["text"]},{"provider":"opencode-cli","model":"cat-jam-free","input_modalities":["text"]},{"provider":"opencode-cli","model":"longcat-2.5-preview-free","input_modalities":["text"]},{"provider":"opencode-cli","model":"mimo-v2.6-flash-free","input_modalities":["text"]},{"provider":"opencode-cli","model":"muse-spark-1.3-contributor-free","input_modalities":["text"]},{"provider":"opencode-cli","model":"nemotron-3.5-lightning-free","input_modalities":["text"]},{"provider":"opencode-cli","model":"space-bunny-free","input_modalities":["text"]},{"provider":"opencode-cli","model":"step-5-preview-free","input_modalities":["text"]},{"provider":"muse-code-cli","model":"muse-ember-1.1","input_modalities":["text","image"]},{"provider":"muse-code-cli","model":"muse-spark-1.3","input_modalities":["text","image"]}],"fallback_pools":["premium","swarm"],"auto_catalog":true,"auto_catalog_providers":["minimax","synthetic","zai","openai-codex","github-copilot","github-copilot-enterprise","alibaba","opencode-go","workers-ai","ollama-cloud","groq","google","cerebras","opencode-cli","kilo","commandcode"]}'
         - name: TUSKER_POOL_PRIVACY
           value: '{"models":[{"provider":"mlx-mac","model":"qwen3.8-27b","input_modalities":["text","image"],"weight":1.0},{"provider":"mlx-mac","model":"shirdel-coder-9b-claude-fable-5:latest","input_modalities":["text","image"],"weight":1.0},{"provider":"mlx-mac","model":"inkling-2-mini:26b-a5b-nvfp4","input_modalities":["text","image"],"weight":1.0},{"provider":"synthetic","model":"hf:deepseek-ai/DeepSeek-V4.1-Flash-1017","input_modalities":["text"],"weight":0.2},{"provider":"apim","model":"gpt-5.6-luna","input_modalities":["text","image"],"weight":0.05},{"provider":"openai-codex","model":"gpt-6-luna","input_modalities":["text","image"],"weight":0.05}],"context_window":128000,"zdr":true,"auto_catalog":true,"require_tool_qualification":true,"auto_catalog_providers":["mlx-mac","openai-codex","github-copilot-enterprise","ollama-cloud","opencode-go","synthetic","commandcode"]}'
         - name: TUSKER_POOL_PREMIUM

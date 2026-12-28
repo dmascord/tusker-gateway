@@ -94,6 +94,7 @@ WORKLOADS=(
     "tusker-gateway|${MANIFEST}"
     "tusker-opencode-worker|${REPO_ROOT}/k8s/worker-opencode.yaml"
     "tusker-claude-worker|${REPO_ROOT}/k8s/worker-claude.yaml"
+    "tusker-muse-worker|${REPO_ROOT}/k8s/worker-muse.yaml"
 )
 
 # Parallel indexed arrays (bash 3.2 compatible: no associative arrays here).

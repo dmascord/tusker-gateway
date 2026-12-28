@@ -41,10 +41,16 @@ def test_default_code_pool_includes_current_provider_routes(monkeypatch):
         ("groq", "openai/gpt-oss-20b"),
         ("groq", "qwen/qwen3.6-27b"),
         ("arcee", "trinity-mini"),
-        ("meta", "muse-ember-1.1"),
     } <= routes
+    # Direct pay-per-token meta route must never re-enter the pool, and the
+    # subscription provider must not carry static pool routes: Meta
+    # attestation-gates the subscription key against Muse Code's reserved
+    # tool names, so raw API calls with agent tool surfaces are refused.
+    assert ("meta", "muse-ember-1.1") not in routes
+    assert not any(provider == "muse-subscription" for provider, _ in routes)
     assert "opencode-go" in pool.auto_catalog_providers
-    assert "meta" in pool.auto_catalog_providers
+    assert "muse-subscription" not in pool.auto_catalog_providers
+    assert "meta" not in pool.auto_catalog_providers
 
 
 def test_default_privacy_pool_has_no_manual_routes_and_requires_qualification(monkeypatch):

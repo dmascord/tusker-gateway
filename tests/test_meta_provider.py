@@ -4,6 +4,12 @@ Meta Model API (https://api.meta.ai/v1): OpenAI-compatible chat completions,
 bearer auth via META_AI_API_KEY. Muse Ember 1.1 is served in Standard mode
 only (content not used for training), so meta is ZDR-safe but held out of
 the privacy pool until ZDR is explicitly enabled.
+
+The direct ``meta`` provider is pay-per-token and is denied by the builtin
+blacklist (``meta/*``). Muse is served via the Muse Code flat subscription
+(``muse-subscription`` on /responses): the subscription key is
+attestation-gated to that endpoint and draws the flat allowance, while
+/chat/completions returns ``client_attestation_denied``.
 """
 
 from __future__ import annotations
@@ -43,8 +49,32 @@ def test_meta_key_loading():
     assert cfg["provider_api_keys"]["meta"] == "meta-private-key"
 
 
-def test_meta_code_pool_route_static():
-    """meta/muse-ember-1.1 is a static curated route in the code pool."""
+def test_muse_subscription_provider_registered():
+    """muse-subscription must be a Responses provider with its own key."""
+    assert "muse-subscription" in DEFAULT_PROVIDER_REGISTRY
+    pc = DEFAULT_PROVIDER_REGISTRY["muse-subscription"]
+    assert pc.name == "muse-subscription"
+    assert pc.kind == "bearer"
+    assert pc.base_url == "https://api.meta.ai/v1"
+    assert pc.chat_path == "/responses"
+    assert pc.auth_env == "MUSE_SUBSCRIPTION_API_KEY"
+    assert pc.zdr_ok is False
+
+
+def test_direct_meta_is_blacklisted_by_default():
+    """meta/* (pay-per-token) is denied even without env configuration."""
+    from tusker_gateway.config import BUILTIN_BLACKLISTED_MODELS, model_is_blacklisted
+
+    assert "meta/*" in BUILTIN_BLACKLISTED_MODELS
+    cfg = load_config()
+    assert model_is_blacklisted(cfg, "meta", "muse-ember-1.1")
+    assert model_is_blacklisted(cfg, "meta", "muse-spark-1.3")
+    assert not model_is_blacklisted(cfg, "muse-subscription", "muse-ember-1.1")
+    assert not model_is_blacklisted(cfg, "commandcode", "meta/muse-ember-1.1:free")
+
+
+def test_muse_subscription_code_pool_route_static():
+    """Neither the pay-per-token nor the subscription provider carries routes."""
     env_snapshot = {k: v for k, v in os.environ.items() if k.startswith("TUSKER_POOL_")}
     for key in tuple(os.environ):
         if key.startswith("TUSKER_POOL_") or key == "TUSKER_AUTO_CATALOG_PROVIDERS":
@@ -54,8 +84,13 @@ def test_meta_code_pool_route_static():
 
         pool = _load_pools()["code"]
         routes = {(m["provider"], m["model"]) for m in pool.models}
-        assert ("meta", "muse-ember-1.1") in routes
-        assert pool.auto_catalog_providers and "meta" in pool.auto_catalog_providers
+        assert ("meta", "muse-ember-1.1") not in routes
+        assert not any(provider == "muse-subscription" for provider, _ in routes)
+        assert "meta" not in pool.auto_catalog_providers
+        assert "muse-subscription" not in pool.auto_catalog_providers
+        # The Muse Code CLI worker is the subscription-backed route.
+        assert ("muse-code-cli", "muse-ember-1.1") in routes
+        assert ("muse-code-cli", "muse-spark-1.3") in routes
     finally:
         # Restore TUSKER_POOL_* env so other tests are not affected.
         for key in tuple(os.environ):
