@@ -26,7 +26,7 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
       containers:
       - name: tusker-muse-worker
-        image: registry.tusker.net.au:5000/tusker-gateway@sha256:PLACEHOLDER
+        image: registry.tusker.net.au:5000/tusker-gateway@sha256:0000000000000000000000000000000000000000000000000000000000000000
         imagePullPolicy: Always
         command: ["tini", "--", "python", "-m", "tusker_gateway.worker"]
         envFrom:
