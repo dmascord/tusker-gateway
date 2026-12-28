@@ -3675,6 +3675,15 @@ class PassthroughClient:
             body["tool_choice"] = (
                 _responses_tool_choice(tool_choice) if tool_choice is not None else "auto"
             )
+            # Meta upstreams accept only ``auto``; required/named downgrade
+            # to ``auto`` here and are re-validated against the returned
+            # stream upstream.
+            if _meta_upstream_route(provider, model):
+                if body.get("tool_choice") == "none":
+                    body.pop("tools", None)
+                    body.pop("tool_choice", None)
+                elif body.get("tool_choice") != "auto":
+                    body["tool_choice"] = "auto"
             body["parallel_tool_calls"] = True
         if extra_body:
             # Forward everything from extra_body upstream except the
