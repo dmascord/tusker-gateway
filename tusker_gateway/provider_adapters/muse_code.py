@@ -118,7 +118,10 @@ class MuseCodeCLIAdapter:
         if not resolved:
             raise ProviderError("Muse Code CLI is not installed", code="muse_code_cli_unavailable")
         manifest = _normalise_tools(tools, tool_choice)
-        prompt = _prompt(messages, has_tools=bool(manifest), tool_choice=tool_choice, provider_label="muse-code-cli")
+        prompt = _prompt(
+            messages, has_tools=bool(manifest), tool_choice=tool_choice,
+            allow_images=True, provider_label="muse-code-cli",
+        )
         if manifest:
             listing = "\n".join(
                 f"- {tool['mcp_name']}: {tool['name']} — {tool['description']}".rstrip(" —")
@@ -131,6 +134,8 @@ class MuseCodeCLIAdapter:
                 "\nCall the tool by its mcp__gateway__ name with the arguments in its schema.</gateway_mcp_tools>"
             )
         temp_dir = Path(tempfile.mkdtemp(prefix="tusker-muse-code-"))
+        from tusker_gateway.provider_adapters.claude_code import _image_attachments
+        image_paths = _image_attachments(messages, temp_dir, provider_label="muse-code-cli")
         manifest_file = temp_dir / "tools.json"
         call_file = temp_dir / "tool-call.json"
         manifest_file.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
@@ -144,6 +149,8 @@ class MuseCodeCLIAdapter:
             config = {"command": sys.executable, "args": ["-m", "tusker_gateway.provider_adapters.mcp_stdio"],
                       "env": {"TUSKER_MCP_MANIFEST": "${TUSKER_MCP_MANIFEST}", "TUSKER_MCP_CALL_FILE": "${TUSKER_MCP_CALL_FILE}"}}
             command += ["-c", "mcpServers.gateway=" + json.dumps(config, separators=(",", ":"))]
+        for image_path in image_paths:
+            command.extend(["--image", image_path])
         command.append(prompt)
         proc = None
         try:

@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
@@ -93,6 +94,38 @@ def test_text_completion_collects_deltas_and_usage():
     command = spawn.call_args[0]
     assert "--json" in command and "--preset" in command
     assert command[command.index("--model") + 1] == "muse-ember-1.1"
+
+
+def test_image_blocks_are_passed_to_the_cli_as_files():
+    """Image parts become ``--image`` files the Muse CLI can attach."""
+    png = ("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQ"
+           "AAAABJRU5ErkJggg==")
+    stdout = _events({"payload_type": "run.terminal.completed", "payload": {"text": "Salmon"}})
+    seen: dict[str, bytes] = {}
+
+    def fake_spawn(*command, **kwargs):
+        # Capture the attachment while the request-scoped scratch dir still
+        # exists; it is removed with the request.
+        path = Path(command[command.index("--image") + 1])
+        seen["path"] = str(path)
+        seen["bytes"] = path.read_bytes()
+        return _FakeProcess(stdout=stdout)
+
+    with patch("tusker_gateway.provider_adapters.muse_code.shutil.which", return_value="/usr/bin/muse"), \
+         patch("tusker_gateway.provider_adapters.muse_code.asyncio.create_subprocess_exec",
+               side_effect=fake_spawn) as spawn:
+        result = asyncio.run(MuseCodeCLIAdapter().chat(
+            provider="muse-code-cli", model="muse-ember-1.1",
+            messages=[{"role": "user", "content": [
+                {"type": "text", "text": "What color?"},
+                {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{png}"}},
+            ]}],
+        ))
+    assert result["choices"][0]["message"]["content"] == "Salmon"
+    assert seen["path"].endswith(".png")
+    assert seen["bytes"][:4] == b"\x89PNG"
+    # The scratch dir is removed with the request, so no image bytes survive it.
+    assert not Path(seen["path"]).exists()
 
 
 def test_tool_call_from_call_file_becomes_a_tool_completion():
