@@ -28,7 +28,7 @@ DEPLOY=tusker-gateway
 # The kilo worker is NOT a target: the kilo CLI was retired (2026-11-30) and
 # kilo routes are served by the kilo HTTP provider. See
 # docs/incidents/2026-11-30-kilo-cli-retirement.md.
-TARGETS=(tusker-gateway tusker-opencode-worker tusker-claude-worker)
+TARGETS=(tusker-gateway tusker-opencode-worker tusker-claude-worker tusker-muse-worker)
 REGISTRY=registry.tusker.net.au:5000
 
 manifest_for() {
@@ -36,6 +36,7 @@ manifest_for() {
         tusker-gateway) echo k8s/deployment.yaml ;;
         tusker-opencode-worker) echo k8s/worker-opencode.yaml ;;
         tusker-claude-worker) echo k8s/worker-claude.yaml ;;
+        tusker-muse-worker) echo k8s/worker-muse.yaml ;;
         *) echo "ERROR: no manifest for target $1" >&2; return 1 ;;
     esac
 }

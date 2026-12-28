@@ -383,6 +383,7 @@ def load_config() -> dict[str, Any]:
         "commandcode": ["COMMAND_CODE_API_KEY"],
         "meta": ["META_AI_API_KEY"],
         "muse-subscription": ["MUSE_SUBSCRIPTION_API_KEY"],
+        "muse-code-cli": [],
         "workers-ai": ["CF_API_TOKEN"],
         "github-copilot": ["GITHUB_TOKEN", "COPILOT_GITHUB_TOKEN"],
         "github-copilot-enterprise": ["GITHUB_COPILOT_ENTERPRISE_TOKEN"],
@@ -655,6 +656,17 @@ DEFAULT_PROVIDER_REGISTRY: dict[str, ProviderConfig] = {
         auth_type="local",
         zdr_ok=False,
     ),
+    # Official Muse Code CLI, backed by the subscription OAuth credential.
+    # Requests run through a dedicated worker process; the gateway never sends
+    # the subscription credential to Meta directly.
+    "muse-code-cli": ProviderConfig(
+        "muse-code-cli",
+        "local",
+        "muse-code://local",
+        "/chat/completions",
+        auth_type="local",
+        zdr_ok=False,
+    ),
     # Kilo Gateway's OpenRouter-compatible API. Free-tier models are
     # anonymously accessible; an optional KILO_CODE_API_KEY or KILO_API_KEY
     # is still forwarded when configured for authenticated routes.
@@ -838,17 +850,14 @@ DEFAULT_PROVIDER_REGISTRY: dict[str, ProviderConfig] = {
         models_path="/models",
         zdr_ok=False,
     ),
-    # Muse Code subscription (flat monthly, e.g. Everyday $5) — same host,
-    # Responses endpoint. The subscription key (``LLM|…``, minted by the
-    # Muse Code CLI onboarding) is attestation-gated by endpoint:
-    # /v1/responses accepts it and draws the flat allowance, while
-    # /chat/completions and /v1/messages return
-    # ``client_attestation_denied`` ("subscriptions cover requests from the
-    # Muse Code client only"). The CLI sends header markers
-    # (x-client-id: tbh:exec, x-tbh-*, muse-build UA); passthrough adds the
-    # same markers for this provider (see _muse_subscription_headers).
-    # Auth via MUSE_SUBSCRIPTION_API_KEY. Not ZDR: subscription defaults to
-    # Contributor mode, so keep it out of the privacy pool.
+    # Muse Code subscription (flat monthly, e.g. Everyday $5). The
+    # subscription key (``LLM|…``) is minted by Muse Code CLI onboarding and
+    # is intended for the genuine Muse Code client. The raw Responses endpoint
+    # accepts text and MCP-namespaced tool calls, but reserved Muse Code agent
+    # tool names receive ``client_attestation_denied`` outside the CLI. The
+    # gateway therefore keeps this provider disabled until the CLI worker
+    # adapter is wired. Auth via MUSE_SUBSCRIPTION_API_KEY. Not ZDR:
+    # subscription defaults to Contributor mode, so keep it out of privacy.
     "muse-subscription": ProviderConfig(
         "muse-subscription",
         "bearer",
@@ -1075,26 +1084,33 @@ def _load_pools() -> dict[str, PoolConfig]:
                     "input_modalities": ["text", "image"],
                 },
                 {"provider": "arcee", "model": "trinity-mini", "input_modalities": ["text"]},
-                # Muse is served via subscription routes only: the Muse Code
-                # flat-rate subscription (``muse-subscription`` on /responses
-                # with the subscription key) and the free slugs on
-                # commandcode/kilo/opencode-go discovered through their
-                # authenticated catalogs. The direct Meta Model API
-                # (``meta`` provider) is pay-per-token and is denied by
-                # BUILTIN_BLACKLISTED_MODELS (``meta/*``) so a pay-as-you-go
-                # META_AI_API_KEY can never be billed.
+                # The Muse Code CLI worker draws the Muse Code subscription
+                # allowance, so its routes are subscription-backed too.
                 {
-                    "provider": "muse-subscription",
+                    "provider": "muse-code-cli",
                     "model": "muse-ember-1.1",
                     "input_modalities": ["text", "image"],
-                    "context_window": 1048576,
                 },
                 {
-                    "provider": "muse-subscription",
+                    "provider": "muse-code-cli",
                     "model": "muse-spark-1.3",
                     "input_modalities": ["text", "image"],
-                    "context_window": 1048576,
                 },
+                # Muse is served via subscription-backed routes only:
+                # commandcode/kilo/opencode-go free Muse slugs discovered
+                # through their authenticated catalogs, plus the
+                # ``muse-code-cli`` worker, which drives the official Muse
+                # Code CLI and therefore draws the Muse Code subscription
+                # allowance. The direct Meta Model API (``meta`` provider) is
+                # pay-per-token and is denied by BUILTIN_BLACKLISTED_MODELS
+                # (``meta/*``) so a pay-as-you-go META_AI_API_KEY can never be
+                # billed. The Muse Code flat subscription cannot serve raw
+                # API calls: Meta attestation-gates the ``LLM|…`` subscription
+                # key per tool surface (any request whose tool surface
+                # matches Muse Code's reserved names — bash/shell/search — is
+                # refused with ``client_attestation_denied`` for non-CLI
+                # clients), so the subscription is usable only through the
+                # Muse Code CLI.
             ],
             fallback_pools=("premium", "swarm"),
             auto_catalog=True,

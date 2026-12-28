@@ -74,7 +74,7 @@ def test_direct_meta_is_blacklisted_by_default():
 
 
 def test_muse_subscription_code_pool_route_static():
-    """muse-subscription routes are static in the code pool; meta is not."""
+    """Neither the pay-per-token nor the subscription provider carries routes."""
     env_snapshot = {k: v for k, v in os.environ.items() if k.startswith("TUSKER_POOL_")}
     for key in tuple(os.environ):
         if key.startswith("TUSKER_POOL_") or key == "TUSKER_AUTO_CATALOG_PROVIDERS":
@@ -84,38 +84,16 @@ def test_muse_subscription_code_pool_route_static():
 
         pool = _load_pools()["code"]
         routes = {(m["provider"], m["model"]) for m in pool.models}
-        assert ("muse-subscription", "muse-ember-1.1") in routes
-        assert ("muse-subscription", "muse-spark-1.3") in routes
         assert ("meta", "muse-ember-1.1") not in routes
+        assert not any(provider == "muse-subscription" for provider, _ in routes)
         assert "meta" not in pool.auto_catalog_providers
+        assert "muse-subscription" not in pool.auto_catalog_providers
+        # The Muse Code CLI worker is the subscription-backed route.
+        assert ("muse-code-cli", "muse-ember-1.1") in routes
+        assert ("muse-code-cli", "muse-spark-1.3") in routes
     finally:
         # Restore TUSKER_POOL_* env so other tests are not affected.
         for key in tuple(os.environ):
             if key.startswith("TUSKER_POOL_") or key == "TUSKER_AUTO_CATALOG_PROVIDERS":
                 os.environ.pop(key, None)
         os.environ.update(env_snapshot)
-
-
-def test_muse_subscription_headers_carry_cli_attestation():
-    """Subscription requests carry the Muse Code CLI client markers."""
-    from tusker_gateway.passthrough import _muse_subscription_headers
-
-    messages = [{"role": "user", "content": "hello"}]
-    headers = _muse_subscription_headers(messages)
-    assert headers["x-client-id"] == "tbh:exec"
-    assert headers["x-tbh-contributor-mode"] == "0"
-    assert headers["x-tbh-agent-role"] == "main"
-    assert headers["User-Agent"].startswith("muse-build/")
-    session_id = headers["x-tbh-session-id"]
-    assert session_id
-    for key in (
-        "x-meta-ai-gateway-session-id",
-        "x-tbh-thread-id",
-        "x-tbh-root-session-id",
-    ):
-        assert headers[key] == session_id
-    # Stable per conversation opening.
-    assert _muse_subscription_headers(messages)["x-tbh-session-id"] == session_id
-    assert _muse_subscription_headers(
-        [{"role": "user", "content": "different"}]
-    )["x-tbh-session-id"] != session_id
