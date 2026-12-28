@@ -1075,20 +1075,26 @@ def _load_pools() -> dict[str, PoolConfig]:
                     "input_modalities": ["text", "image"],
                 },
                 {"provider": "arcee", "model": "trinity-mini", "input_modalities": ["text"]},
-                # Muse is served via subscription-backed routes only:
-                # commandcode/kilo/opencode-go free Muse slugs discovered
-                # through their authenticated catalogs. The direct Meta Model
-                # API (``meta`` provider) is pay-per-token and is denied by
+                # Muse is served via subscription routes only: the Muse Code
+                # flat-rate subscription (``muse-subscription`` on /responses
+                # with the subscription key) and the free slugs on
+                # commandcode/kilo/opencode-go discovered through their
+                # authenticated catalogs. The direct Meta Model API
+                # (``meta`` provider) is pay-per-token and is denied by
                 # BUILTIN_BLACKLISTED_MODELS (``meta/*``) so a pay-as-you-go
-                # META_AI_API_KEY can never be billed. The Muse Code flat
-                # subscription itself cannot serve raw API calls: Meta
-                # attestation-gates the ``LLM|…`` subscription key per tool
-                # surface (any request whose tool surface matches Muse Code's
-                # reserved names — bash/shell/search — is refused with
-                # ``client_attestation_denied`` for non-CLI clients), so the
-                # subscription is usable only through the Muse Code CLI; a
-                # muse-code-cli worker adapter is the future path if gateway
-                # access to the flat allowance is wanted.
+                # META_AI_API_KEY can never be billed.
+                {
+                    "provider": "muse-subscription",
+                    "model": "muse-ember-1.1",
+                    "input_modalities": ["text", "image"],
+                    "context_window": 1048576,
+                },
+                {
+                    "provider": "muse-subscription",
+                    "model": "muse-spark-1.3",
+                    "input_modalities": ["text", "image"],
+                    "context_window": 1048576,
+                },
             ],
             fallback_pools=("premium", "swarm"),
             auto_catalog=True,
