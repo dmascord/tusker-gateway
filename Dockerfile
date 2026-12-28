@@ -23,7 +23,7 @@ RUN npm install --global --no-audit --no-fund \
  && chmod 0755 /opt/provider-cli/* \
  && /opt/provider-cli/claude --version \
  && /opt/provider-cli/opencode --version \
- && curl -fsSL -o /opt/provider-cli/muse "https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=${MUSE_CODE_VERSION}&file=muse-x86-linux" \
+ && node -e "const{writeFileSync}=require('fs');fetch('https://lookaside.facebook.com/lookaside/muse/download/?channel=muse&version=${MUSE_CODE_VERSION}&file=muse-x86-linux').then(r=>{if(!r.ok)throw new Error('muse download failed: '+r.status);return r.arrayBuffer()}).then(b=>writeFileSync('/opt/provider-cli/muse',Buffer.from(b)))" \
  && echo "${MUSE_CODE_SHA256}  /opt/provider-cli/muse" | sha256sum -c - \
  && chmod 0755 /opt/provider-cli/muse \
  && /opt/provider-cli/muse --version
