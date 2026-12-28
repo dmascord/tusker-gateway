@@ -118,13 +118,27 @@ subscriptions default to Contributor mode (the CLI is invoked with
 
 ## Verification (2026-12-28)
 
-- `pytest tests/ --ignore=tests/test_passthrough_providers.py` — 2575 passed,
-  8 skipped.
+- `pytest tests/ --ignore=tests/test_passthrough_providers.py` — 2576 passed,
+  8 skipped (at `db39ae0`, after the image-input fix).
 - Live through the gateway: `model=muse-code-cli/muse-ember-1.1` text turn →
-  `gateway-muse-ok`; tool turn → `finish_reason=tool_calls` with
-  `ping(value=7)`.
-- `muse usage` in the worker pod: `Tier: Muse Code Everyday Usage`, window
-  24% → 25% across the test turns — the requests drew the flat allowance.
+  `e2e-text-ok`; streaming turn → 5 SSE frames with `[DONE]`; tool turn →
+  `finish_reason=tool_calls` with `ping(value=7)`; image turn → the model
+  named the attached image.
+- Image input: the code pool advertises image modality for `muse-code-cli`, so
+  the adapter materializes base64 image data URLs into the request-scoped
+  scratch dir and passes them to `muse exec --image`. Remote image URLs are
+  rejected (`invalid_image_url`) rather than fetched by the CLI, matching the
+  Claude adapter's rule.
+- `muse usage` in the worker pod: `Tier: Muse Code Everyday Usage`. The
+  allowance meter is an integer percentage over a rolling 5-hour window, so
+  small turns do not move it and a window rollover resets it to 0. Measured
+  consumption in one window: six turns of ~30.7K prompt + ~5K completion
+  tokens (≈220K tokens) moved the window 0% → 2% and the weekly 8% → 9%.
+- The decisive billing contrast, measured on the same binary in the same pod:
+  the worker's OAuth credential (`obtained_via: device_code`) reports
+  `Tier: Muse Code Everyday Usage`, while the pay-as-you-go key form
+  (`META_AI_API_KEY`, `LLM_…`) reports `No subscription allowance (api_key)`.
+  The gateway never sends the pay-as-you-go key to Meta.
 - Live denials: `meta/muse-ember-1.1` → 400 `model_blacklisted`;
   `muse-subscription/muse-ember-1.1` → 400 `provider_route_disabled`.
 - `k8s/verify-provenance.sh` → "all tracked manifests, live Deployments,
