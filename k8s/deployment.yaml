@@ -190,13 +190,19 @@ spec:
           value: arcee,arliai,cohere,openai,cerebras
         # These providers currently have no usable pool route. Keeping them
         # out of pool construction prevents repeated missing-key/quota noise.
+        # muse-subscription is disabled until a real Muse Code CLI worker
+        # exists: Meta attestation-gates the subscription key against Muse
+        # Code's reserved agent-tool names, so gateway requests carrying an
+        # agent tool surface are refused (client_attestation_denied), and the
+        # subscription credential is licensed for the Muse Code client only.
+        # See docs/incidents/2026-12-28-muse-subscription-billing.md.
         - name: TUSKER_DISABLED_PROVIDERS
           value: arcee,cohere,cerebras
         # Block explicit chat/Responses/Anthropic provider routes while the
         # upstream accounts are retired or unavailable. This fails fast with
         # provider_route_disabled instead of returning an upstream 502.
         - name: TUSKER_PASSTHROUGH_DISABLED_PROVIDERS
-          value: cerebras
+          value: cerebras,muse-subscription
         # Deny-list for upstream models that emit unsafe/high-impact tool
         # plans (xiaomi/mimo-v2.5 is greylisted for the tool-guard), plus
         # operator demotions for chronically slow routes. Multi-day p95s

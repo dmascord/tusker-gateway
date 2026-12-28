@@ -51,8 +51,11 @@ compliant way to consume the plan.
   cannot re-add it.
 - The `muse-subscription` provider is registered (`/responses`,
   `MUSE_SUBSCRIPTION_API_KEY`) but is **disabled** in the deployment
-  (`TUSKER_DISABLED_PROVIDERS`) and carries no pool routes, because Meta
-  refuses agent tool surfaces for non-CLI clients.
+  (`TUSKER_DISABLED_PROVIDERS` and `TUSKER_PASSTHROUGH_DISABLED_PROVIDERS`)
+  and carries no pool routes, because Meta refuses agent tool surfaces for
+  non-CLI clients. Text-only requests do pass, but a route that silently
+  works for prose and 403s for every agent turn is worse than a clear
+  `provider_route_disabled`.
 - `meta` and `muse-subscription` remain absent from the privacy pool
   (`zdr_ok=False`); Muse Ember is Standard-mode only and subscriptions default
   to Contributor mode.
