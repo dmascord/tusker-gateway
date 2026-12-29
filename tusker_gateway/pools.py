@@ -44,6 +44,8 @@ from tusker_gateway.value import (
 )
 from tusker_gateway.model_capability import (
     INPUT_MODALITY_CAPABILITIES,
+    MODEL_CAPABILITY_PROBE_VERSION,
+    OUTPUT_MODALITY_CAPABILITIES,
     PRIVACY_ZDR_CAPABILITY,
     PRIVACY_ZDR_PROBE_VERSION,
     STRUCTURED_OUTPUT_CAPABILITY,
@@ -1074,6 +1076,7 @@ class PoolManager:
                     for record in records
                     if record.capability.startswith("input_")
                     and record.capability in INPUT_MODALITY_CAPABILITIES
+                    and record.probe_version == MODEL_CAPABILITY_PROBE_VERSION
                     and record.status in {"advertised", "discovered", "passed"}
                 }
                 if evidenced_modalities:
@@ -1187,6 +1190,15 @@ class PoolManager:
                     else None
                 )
             )
+            if (
+                record is not None
+                and record.probe_version != MODEL_CAPABILITY_PROBE_VERSION
+            ):
+                # Evidence from an older probe contract is not authoritative.
+                # In particular, v2 accepted any HTTP 200 response -- including
+                # a text-only model's "I can't view images" refusal -- as a
+                # passed image probe.
+                record = None
             # An explicit pool/catalog declaration is a hard negative. A
             # stale or overly broad successful probe must not turn a known
             # text-only route (notably xiaomi/mimo-v2.5-pro) into a vision
@@ -1299,8 +1311,16 @@ class PoolManager:
             prefix: str,
         ) -> frozenset[str] | None:
             effective = set(baseline) if baseline is not None else None
+            known = (
+                INPUT_MODALITY_CAPABILITIES
+                if prefix == "input_"
+                else OUTPUT_MODALITY_CAPABILITIES
+            )
             for record in records:
-                if not record.capability.startswith(prefix):
+                if (
+                    record.capability not in known
+                    or record.probe_version != MODEL_CAPABILITY_PROBE_VERSION
+                ):
                     continue
                 modality = record.capability[len(prefix):]
                 if record.status == "passed":

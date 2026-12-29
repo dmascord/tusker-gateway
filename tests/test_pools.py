@@ -2073,6 +2073,68 @@ def test_explicit_text_only_route_cannot_be_admitted_by_stale_image_probe():
         assert manager.select("code", required_input_modalities={"image"}) is None
 
 
+def test_older_modality_probe_evidence_is_not_authoritative(tmp_path):
+    """v2 accepted HTTP 200 refusals as passed image probes.
+
+    Stale advertised/passed rows from that contract must not keep admitting
+    text-only opencode-cli free models for image requests.
+    """
+    manager = PoolManager(
+        {
+            "pools": {
+                "code": PoolConfig(
+                    name="code",
+                    models=[
+                        {
+                            "provider": "opencode-cli",
+                            "model": "iceman-free",
+                            "auto_discovered": True,
+                        },
+                        {
+                            "provider": "opencode-cli",
+                            "model": "flint-v1.1-free",
+                            "auto_discovered": True,
+                        },
+                    ],
+                ),
+            },
+            "quality_db_path": str(tmp_path / "quality.db"),
+            "model_capability_db_path": str(tmp_path / "model-capability.db"),
+            "excluded_providers": [],
+            "provider_api_keys": {"opencode-cli": "k-opencode"},
+        }
+    )
+    manager._model_capability_db.record(
+        provider="opencode-cli",
+        model="iceman-free",
+        capability="input_image",
+        status="passed",
+        source="modality_probe",
+        probe_version="model-capability-v2",
+    )
+    manager._model_capability_db.record(
+        provider="opencode-cli",
+        model="flint-v1.1-free",
+        capability="input_image",
+        status="advertised",
+        source="catalog",
+        probe_version="model-capability-v2",
+    )
+    assert manager.select("code", required_input_modalities={"image"}) is None
+
+    manager._model_capability_db.record(
+        provider="opencode-cli",
+        model="iceman-free",
+        capability="input_image",
+        status="passed",
+        source="modality_probe",
+    )
+    assert manager.select("code", required_input_modalities={"image"}) == (
+        "opencode-cli",
+        "iceman-free",
+    )
+
+
 def test_unknown_non_text_modalities_are_not_eligible_without_evidence():
     with tempfile.TemporaryDirectory() as tmpdir:
         manager = PoolManager(

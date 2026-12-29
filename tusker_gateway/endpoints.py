@@ -7795,17 +7795,46 @@ _DIRECT_CLI_INPUT_MODALITIES = {
 
 
 def _direct_route_supports_modalities(
-    provider: str, model: str, body: dict[str, Any]
+    provider: str,
+    model: str,
+    body: dict[str, Any],
+    *,
+    capability_db: Any | None = None,
+    allow_unprobed: bool = False,
 ) -> bool:
     required = _required_input_modalities(body.get("messages"))
     if not required:
         return True
-    normalized_provider = provider.strip().lower()
+    normalized_provider = provider.strip().lower().replace("_", "-")
     key = (normalized_provider, model.strip().lower())
     if key in _DIRECT_TEXT_ONLY_IMAGE_MODELS:
         return False
     supported = _DIRECT_CLI_INPUT_MODALITIES.get(normalized_provider)
-    return supported is None or required <= supported
+    if supported is not None and not required <= supported:
+        return False
+    if (
+        normalized_provider == "opencode-cli"
+        and "image" in required
+        and not allow_unprobed
+    ):
+        # The CLI's model list carries no modality metadata; passing a file
+        # with ``run --file`` to a text-only free model merely yields an HTTP
+        # 200 refusal. Require current explicit probe evidence for direct
+        # routes too. Loopback qualification probes are exempt so the
+        # modality runner can establish that evidence in the first place.
+        record = (
+            capability_db.get(normalized_provider, model.strip(), "input_image")
+            if capability_db is not None
+            else None
+        )
+        if (
+            record is None
+            or getattr(record, "status", None) != "passed"
+            or getattr(record, "probe_version", None)
+            != MODEL_CAPABILITY_PROBE_VERSION
+        ):
+            return False
+    return True
 
 
 def _route_target(
@@ -7855,7 +7884,16 @@ def _route_target(
                 f"model is not trusted for high-impact tools: {route.provider}/{route.model}",
                 code="high_impact_model_not_trusted",
             )
-        if not _direct_route_supports_modalities(route.provider, route.model, body):
+        capability_db = (
+            request.app.get("model_capabilities") if request is not None else None
+        )
+        if not _direct_route_supports_modalities(
+            route.provider,
+            route.model,
+            body,
+            capability_db=capability_db,
+            allow_unprobed=_is_loopback_qualification_probe(request),
+        ):
             raise BadRequestError(
                 f"model route does not support requested input modalities: {route.provider}/{route.model}",
                 code="unsupported_input_modality",

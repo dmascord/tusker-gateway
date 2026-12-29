@@ -25,6 +25,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -81,7 +82,7 @@ _MODALITY_TO_CAPABILITY = {
 # generic catalog adapter consequently supplies a conservative text default.
 # Let the behavioral probe discover image support for this provider instead of
 # requiring a hand-maintained per-model capability overlay.
-_PROBE_UNADVERTISED_MODALITY_PROVIDERS = frozenset({"ollama-cloud"})
+_PROBE_UNADVERTISED_MODALITY_PROVIDERS = frozenset({"ollama-cloud", "opencode-cli"})
 
 
 def _classify_http_failure(
@@ -137,8 +138,19 @@ def _messages_for_modality(modality: str) -> list[dict[str, Any]]:
     """Build the smallest OpenAI-compatible input for one modality."""
     if modality == "text":
         return [{"role": "user", "content": "Reply with the word acknowledged."}]
+    if modality == "image":
+        # The fixture has three horizontal stripes and a literal green middle
+        # stripe. Asking for that colour gives the probe a deterministic
+        # observation to validate instead of treating any HTTP 200 text -- including
+        # a model's "I can't view images" refusal -- as proof of image support.
+        prompt = (
+            "What color is the middle horizontal stripe of this image? "
+            "Reply with one word."
+        )
+    else:
+        prompt = "Describe the supplied media in one word."
     content: list[dict[str, Any]] = [
-        {"type": "text", "text": "Describe the supplied media in one word."},
+        {"type": "text", "text": prompt},
     ]
     if modality == "image":
         content.append(
@@ -166,6 +178,99 @@ def _messages_for_modality(modality: str) -> list[dict[str, Any]]:
     else:
         raise ValueError(f"unsupported input modality: {modality}")
     return [{"role": "user", "content": content}]
+
+
+_PROBE_REFUSAL_MARKERS = (
+    "does not support image",
+    "doesn't support image",
+    "do not support image",
+    "don't support image",
+    "does not support vision",
+    "doesn't support vision",
+    "image input is not supported",
+    "image inputs are not supported",
+    "image input not supported",
+    "vision input not supported",
+    "not support image input",
+    "not support vision input",
+    "cannot view the image",
+    "can't view the image",
+    "cannot view image",
+    "can't view image",
+    "cannot see the image",
+    "can't see the image",
+    "cannot see image",
+    "can't see image",
+    "cannot read the image",
+    "can't read the image",
+    "cannot read image",
+    "can't read image",
+    "unable to view the image",
+    "unable to view image",
+    "unable to see the image",
+    "unable to see image",
+    "unable to read the image",
+    "unable to read image",
+    "cannot process the image",
+    "can't process the image",
+    "cannot analyze the image",
+    "can't analyze the image",
+    "does not accept image",
+    "doesn't accept image",
+    "does not accept images",
+    "doesn't accept images",
+    "no image input",
+    "not a vision model",
+    "text-only model",
+    "vision is not supported",
+    "vision not supported",
+)
+
+
+def _collect_probe_text(value: Any, parts: list[str]) -> None:
+    if isinstance(value, str):
+        if value.strip():
+            parts.append(value.strip())
+    elif isinstance(value, list):
+        for item in value:
+            _collect_probe_text(item, parts)
+    elif isinstance(value, dict):
+        for key in ("text", "content", "refusal", "output_text"):
+            if key in value:
+                _collect_probe_text(value[key], parts)
+
+
+def _probe_response_text(body: Any) -> str:
+    """Extract only assistant-visible text from a 200 probe response."""
+    if not isinstance(body, dict):
+        return ""
+    parts: list[str] = []
+    choices = body.get("choices")
+    if isinstance(choices, list):
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            message = choice.get("message")
+            if isinstance(message, dict):
+                _collect_probe_text(message.get("content"), parts)
+                _collect_probe_text(message.get("refusal"), parts)
+            _collect_probe_text(choice.get("text"), parts)
+    output = body.get("output")
+    if isinstance(output, list):
+        for item in output:
+            _collect_probe_text(item, parts)
+    return " ".join(parts)
+
+
+def _normalised_probe_text(value: str) -> str:
+    return " ".join(
+        value.lower().replace("\u2019", "'").replace("\u2018", "'").split()
+    )
+
+
+def _modality_refusal(text: str) -> bool:
+    lowered = _normalised_probe_text(text)
+    return any(marker in lowered for marker in _PROBE_REFUSAL_MARKERS)
 
 
 async def probe_input_model(
@@ -222,13 +327,28 @@ async def probe_input_model(
                 result["status"] = "unsupported"
                 result["failure_class"] = "invalid_response"
                 return _finish_result(result, started)
-            if isinstance(body, dict) and (
-                isinstance(body.get("choices"), list) or isinstance(body.get("output"), list)
+            if not isinstance(body, dict) or not (
+                isinstance(body.get("choices"), list)
+                or isinstance(body.get("output"), list)
             ):
-                result["status"] = "passed"
-            else:
                 result["status"] = "unsupported"
                 result["failure_class"] = "invalid_response"
+            else:
+                response_text = _probe_response_text(body)
+                if _modality_refusal(response_text):
+                    result["status"] = "unsupported"
+                    result["failure_class"] = "modality_refused"
+                elif modality == "image" and not re.search(
+                    r"\bgreen\b", _normalised_probe_text(response_text)
+                ):
+                    # A text-only model can return HTTP 200 with a polite
+                    # refusal or an invented answer when the file never
+                    # reached the model. Require the deterministic fixture
+                    # observation before recording image support.
+                    result["status"] = "unsupported"
+                    result["failure_class"] = "image_evidence_mismatch"
+                else:
+                    result["status"] = "passed"
     except asyncio.TimeoutError:
         result["failure_class"] = "timeout"
     except (aiohttp.ClientError, OSError) as exc:

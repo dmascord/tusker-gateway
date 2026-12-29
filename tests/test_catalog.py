@@ -866,8 +866,10 @@ async def test_opencode_cli_catalog_parses_free_namespace(monkeypatch):
     assert calls == [("/usr/bin/opencode", "models")]
     assert [e.model for e in entries] == ["big-pickle", "cat-jam-free", "exo-free"]
     assert all(e.provider == "opencode-cli" for e in entries)
-    # CLI attachments support base64 image input via ``run --file``.
-    assert all(e.input_modalities == frozenset({"text", "image"}) for e in entries)
+    # ``opencode models`` lists names only; CLI --file support does not prove
+    # every free model is vision-capable. Input modalities stay unknown until
+    # a modality probe passes.
+    assert all(e.input_modalities is None for e in entries)
     assert all(e.output_modalities == frozenset({"text"}) for e in entries)
 
 

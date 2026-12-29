@@ -158,6 +158,11 @@ _BUILTIN_PROVIDER_CONTEXT_WINDOWS: dict[str, int] = {
     "gemini": 1_048_576,
     "vertexai": 1_048_576,
     "opencode-go": 128_000,
+    # The CLI free-model catalog carries no context-window metadata. Leaving
+    # this undeclared let 555K-token prompts pass the context filter and land
+    # on small free models (window=undeclared). Keep a conservative built-in
+    # until a published or learned window is known.
+    "opencode-cli": 128_000,
     "minimax": 128_000,
     "moonshot": 128_000,
     "kimi": 128_000,
