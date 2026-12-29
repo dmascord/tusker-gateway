@@ -193,16 +193,32 @@ class PersistentCooldownStore:
         logger.info('hydrated %d capacity group cooldowns from store', loaded)
         return loaded
 
+    @staticmethod
+    def _capped_provider_remaining(
+        until_epoch: float, updated_at: float | None, now_wall: float
+    ) -> float:
+        """Remaining provider-wide window, anchored at the row's update.
+
+        Rows written before the provider-wide mirror cap existed can hold
+        multi-week windows (ollama-cloud to 2027-01-05, workers-ai to
+        2027-01-09 in production). Restoring them verbatim quarantined
+        the whole provider with nothing re-probing it. Anchoring the cap
+        at ``updated_at + cap`` (not ``now + cap``) lets a legacy row
+        expire on its own schedule instead of sliding forever.
+        """
+        cap_until = (updated_at or now_wall) + provider_wide_cooldown_cap()
+        return min(until_epoch, cap_until) - now_wall
+
     def is_provider_active(self, provider: str) -> bool:
         """Return True if provider cooldown is still active."""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT until_epoch FROM provider_cooldowns WHERE provider = ?",
+                "SELECT until_epoch, updated_at FROM provider_cooldowns WHERE provider = ?",
                 (provider,),
             ).fetchone()
         if not row:
             return False
-        return row[0] > time.time()
+        return self._capped_provider_remaining(row[0], row[1], time.time()) > 0
 
     def hydrate_providers(self, tracker: CooldownTracker) -> int:
         """Load active provider cooldowns into an in-memory `CooldownTracker`.
@@ -218,10 +234,12 @@ class PersistentCooldownStore:
         loaded = 0
         removed = 0
         with self._connect() as conn:
-            for provider, until_epoch, _updated in conn.execute(
+            for provider, until_epoch, updated_at in conn.execute(
                 "SELECT provider, until_epoch, updated_at FROM provider_cooldowns"
             ):
-                remaining = until_epoch - now_wall
+                remaining = self._capped_provider_remaining(
+                    until_epoch, updated_at, now_wall
+                )
                 if remaining <= 0:
                     continue
                 if provider.lower() in MODEL_SCOPED_COOLDOWN_PROVIDERS:
@@ -323,10 +341,12 @@ class PersistentCooldownStore:
                     continue
                 tracker.cooldown(provider, model, remaining)
                 loaded += 1
-            for provider, until_epoch in conn.execute(
-                "SELECT provider, until_epoch FROM provider_cooldowns"
+            for provider, until_epoch, updated_at in conn.execute(
+                "SELECT provider, until_epoch, updated_at FROM provider_cooldowns"
             ):
-                remaining = until_epoch - now_wall
+                remaining = self._capped_provider_remaining(
+                    until_epoch, updated_at, now_wall
+                )
                 if remaining <= 0:
                     continue
                 # A model-scoped provider no longer keeps provider-wide mirror

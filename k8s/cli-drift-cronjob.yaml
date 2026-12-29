@@ -143,9 +143,9 @@ spec:
             env:
             # Keep in sync with the Dockerfile ARGs (test_cli_drift_wiring).
             - name: CLAUDE_CODE_CLI_VERSION
-              value: "2.1.332"
+              value: "2.1.358"
             - name: OPENCODE_CLI_VERSION
-              value: "2.4.2"
+              value: "2.6.7"
             volumeMounts:
             - name: script
               mountPath: /check

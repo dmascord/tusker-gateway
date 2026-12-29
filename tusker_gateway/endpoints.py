@@ -2016,7 +2016,10 @@ async def _normalize_stream(
             )
             content_changed = isinstance(raw_content, str) and cleaned_content != raw_content
             if auxiliary_changed or content_changed:
-                logger.info(
+                # Per-chunk in the worst case (providers that emit markup
+                # in nearly every chunk): debug, not info, or one long
+                # tool turn floods the INFO log with thousands of lines.
+                logger.debug(
                     "assistant tool markup sanitized stream=true provider=%s model=%s request_id=%s marker_types=%s raw_chars=%d cleaned_chars=%d native_calls=%d fields=%s",
                     provider or "unknown",
                     model or "unknown",
@@ -2207,7 +2210,7 @@ async def _normalize_stream(
                 and diagnostics_signature != last_tool_diagnostics_signature
             ):
                 last_tool_diagnostics_signature = diagnostics_signature
-                logger.info(
+                logger.debug(
                     "tool diagnostics stream provider=%s model=%s request_id=%s marker_types=%s raw_chars=%d cleaned_chars=%d native_calls=%d text_calls=%d fields=%s",
                     provider or "unknown",
                     model or "unknown",

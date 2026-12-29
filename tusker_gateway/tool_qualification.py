@@ -1026,8 +1026,10 @@ async def run_image_tool_qualification(
             pairs = _interleave_probe_candidates(due, capability_db)
         if limit is not None:
             pairs = pairs[: max(0, limit)]
-        async def one(pair: tuple[str, str]) -> dict[str, Any]:
+        async def one(pair: tuple[str, str]) -> dict[str, Any] | None:
             async with semaphore:
+                if _route_is_quarantined(pair[0], pair[1], cooldown_store):
+                    return None
                 result = await probe_image_tool_model(
                     session, base_url=base_url, api_key=api_key,
                     provider=pair[0], model=pair[1], timeout_secs=timeout_secs,
@@ -1072,7 +1074,8 @@ async def run_image_tool_qualification(
         # batch into a burst (43 probes in one second on 2026-10-27) that the
         # gateway's own rate limiter answered with 429 for every route.
         async with _composite_probe_lock():
-            return await asyncio.gather(*(one(pair) for pair in pairs))
+            gathered = await asyncio.gather(*(one(pair) for pair in pairs))
+            return [result for result in gathered if result is not None]
 
 
 def composite_main(argv: list[str] | None = None) -> int:
@@ -1222,6 +1225,14 @@ async def run_qualification(
         async def one(pair: tuple[str, str]) -> dict[str, Any] | None:
             async with semaphore:
                 if pair[0] in provider_quota_exhausted:
+                    return None
+                # Re-check quarantine per probe (see structured runner):
+                # the provider_quota guard only fires for that exact
+                # failure class, while a plain 429 rate-limit verdict
+                # still cools the provider via the tracker mirror.
+                if not ignore_cooldowns and _route_is_quarantined(
+                    pair[0], pair[1], cooldown_store
+                ):
                     return None
                 result = await probe_model(
                     session,

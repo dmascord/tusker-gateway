@@ -67,6 +67,7 @@ Read in order when picking up the repo:
 | `docs/incidents/2026-12-26-redaction-mutated-alias-shape.md` | Model-mutated aliases outside base32 (`8kkth…`) bypassed the reserved `.redact.invalid` shape check and were re-sealed as ordinary emails; reserve the whole domain and log broken aliases on response restore too. |
 |`docs/incidents/2026-12-28-muse-subscription-billing.md`|Muse Code subscription billing: the pay-per-token `meta` provider is blacklisted (`meta/*`), and the subscription is spent through the official Muse Code CLI in the `tusker-muse-worker` worker (Meta attestation gates agent tool surfaces).|
 |`docs/incidents/2026-12-29-attempt-budget-value-latency.md`|Code chats burning the 300s aggregate budget: 45s attempt idle budget undercut the 90s socket read; value routing passed empty latencies so its speed term was dead; pacer 5h window never engaged after 05:00 UTC.|
+|`docs/incidents/2026-12-29-cost-model-registry-legacy-cooldowns.md`|Follow-up: value cost model never bound to the catalog registry (pricing/pacing inert, ~1 core/pod in refresh churn); pre-cap provider cooldown rows (ollama-cloud, workers-ai) rehydrated for weeks; qualification batches dispatching into mid-batch quarantines; per-chunk INFO log flood; CLI pin drift.|
 | `TODO.md` | Active cross-session work items. |
 
 

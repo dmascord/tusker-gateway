@@ -124,3 +124,50 @@ def test_rehydrate_deletes_stale_model_scoped_provider_mirror(tmp_path):
     assert not tracker.is_cooldown("commandcode", "recursive/flint-v1.1:free")
     assert not tracker.is_cooldown("commandcode", "stealth/glyph-cluster:free")
     assert not tracker.is_cooldown("commandcode", "stealth/crux-alpha:free")
+
+
+def _age_provider_row(tmp_path: Path, provider: str, age_secs: float) -> None:
+    import sqlite3
+    import time as _time
+
+    conn = sqlite3.connect(str(tmp_path / "cooldowns.db"))
+    try:
+        conn.execute(
+            "UPDATE provider_cooldowns SET updated_at = ? WHERE provider = ?",
+            (_time.time() - age_secs, provider),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_rehydrate_caps_a_legacy_provider_window_from_its_update_time(tmp_path):
+    """Pre-cap provider rows must not quarantine a provider for weeks.
+
+    Rows written before the provider-wide mirror cap (2026-12-12) can hold
+    7-30 day windows. Rehydration restored them verbatim every 90s, so the
+    provider stayed at zero selectable routes with nothing re-probing it.
+    The restored window is anchored at the row's updated_at + cap.
+    """
+    store = _store(tmp_path)
+    store.record_provider("workers-ai", 26 * 86400)
+    _age_provider_row(tmp_path, "workers-ai", 3 * 86400)
+
+    tracker = CooldownTracker()
+    store.rehydrate(tracker)
+
+    assert not tracker.is_cooldown("workers-ai", "any-model")
+
+
+def test_hydrate_providers_caps_a_fresh_oversized_provider_window(tmp_path):
+    """A fresh legacy row is restored for at most the provider-wide cap."""
+    from tusker_gateway.cooldown import provider_wide_cooldown_cap
+
+    store = _store(tmp_path)
+    store.record_provider("ollama-cloud", 7 * 86400)
+
+    tracker = CooldownTracker()
+    store.hydrate_providers(tracker)
+
+    remaining = tracker.remaining_cooldown_seconds("ollama-cloud", "any-model")
+    assert 0 < remaining <= provider_wide_cooldown_cap()

@@ -617,3 +617,89 @@ def test_actual_mode_passes_measured_latencies_to_value_scoring(
         ("alpha", "m1"): 45000.0,
         ("beta", "m2"): 200.0,
     }
+
+
+class _CountingRegistry:
+    """Registry double counting entries_for calls (refresh detection)."""
+
+    def __init__(self, entries_by_provider, delay=0.0):
+        self._entries = entries_by_provider
+        self._delay = delay
+        self.entries_for_calls = 0
+        self._lock = __import__("threading").Lock()
+
+    def providers(self):
+        return tuple(self._entries)
+
+    def entries_for(self, provider):
+        with self._lock:
+            self.entries_for_calls += 1
+        if self._delay:
+            __import__("time").sleep(self._delay)
+        return self._entries.get(provider)
+
+
+def test_cost_model_caches_an_empty_rates_snapshot():
+    """A registry with no priced entries must still cache for the TTL.
+
+    Regression: the refresh guard required a non-empty rates dict, so an
+    empty snapshot re-iterated every provider on every rates() call —
+    hundreds of lock-taking no-op refreshes per selection under load.
+    """
+    registry = _CountingRegistry({"alpha": [], "beta": []})
+    cost_model = RouteCostModel(registry)
+
+    for _ in range(3):
+        assert cost_model.rates("alpha", "m1") == (None, None)
+
+    assert registry.entries_for_calls == 2
+
+
+def test_cost_model_refresh_is_single_flight():
+    """Concurrent readers share one rebuild instead of herding.
+
+    Selection runs in a thread pool; on TTL expiry every thread used to
+    rebuild the full rates snapshot concurrently (the dominant CPU cost
+    on a loaded gateway pod).
+    """
+    import threading
+
+    registry = _CountingRegistry(
+        {"alpha": [_FakeEntry("m1", 1.0, 2.0)]}, delay=0.05
+    )
+    cost_model = RouteCostModel(registry)
+    barrier = threading.Barrier(8)
+    results: list = []
+
+    def read():
+        barrier.wait(timeout=5)
+        results.append(cost_model.rates("alpha", "m1"))
+
+    threads = [threading.Thread(target=read) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert results == [(1.0, 2.0)] * 8
+    assert registry.entries_for_calls == 1
+
+
+def test_pool_manager_binds_catalog_registry_into_cost_model(tmp_path, monkeypatch):
+    """The app assigns catalog_registry after construction; pricing must follow.
+
+    Regression: PoolManager built its RouteCostModel in __post_init__ from
+    the still-None catalog_registry field, so in production has_pricing
+    was always False — every route scored value=0 (constant), making the
+    value term and subscription pacing inert.
+    """
+    monkeypatch.setenv("TUSKER_VALUE_ROUTING", "actual")
+    manager = _manager(tmp_path)
+    manager.catalog_registry = _FakeRegistry(
+        {"alpha": [_FakeEntry("m1", 1.0, 2.0)], "beta": [_FakeEntry("m2", 3.0, 4.0)]}
+    )
+
+    picked = manager.select("code")
+
+    assert picked is not None
+    assert manager._value_cost_model.has_pricing("alpha", "m1")

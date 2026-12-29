@@ -652,8 +652,14 @@ async def run_qualification(
         semaphore = asyncio.Semaphore(max(1, max_concurrency))
         probe_delay = max(0.0, per_probe_delay_secs)
 
-        async def one(pair: tuple[str, str]) -> dict[str, Any]:
+        async def one(pair: tuple[str, str]) -> dict[str, Any] | None:
             async with semaphore:
+                # Per-probe quarantine re-check (see structured runner):
+                # a sibling's 429 may have cooled the provider mid-batch.
+                if not ignore_cooldowns and _route_is_quarantined(
+                    pair[0], pair[1], cooldown_store
+                ):
+                    return None
                 result = await probe_input_model(
                     session,
                     base_url=base_url,
@@ -684,7 +690,8 @@ async def run_qualification(
                     await asyncio.sleep(probe_delay)
                 return result
 
-        return await asyncio.gather(*(one(pair) for pair in pairs))
+        gathered = await asyncio.gather(*(one(pair) for pair in pairs))
+        return [result for result in gathered if result is not None]
 
 
 def _print_results(results: list[dict[str, Any]], *, modality: str) -> None:

@@ -2393,6 +2393,17 @@ class PoolManager:
                 )
             except Exception:
                 measured_latencies = {}
+            # The catalog registry is assigned after construction (app
+            # startup binds it explicitly); bind lazily too so every
+            # other construction path still reaches list pricing.
+            _cost_model = self._value_cost_model
+            if (
+                getattr(_cost_model, "_registry", None) is None
+                and self.catalog_registry is not None
+            ):
+                _bind = getattr(_cost_model, "bind_registry", None)
+                if callable(_bind):
+                    _bind(self.catalog_registry)
             value_scores = score_candidates(
                 pool_name=pool_name,
                 candidates=[(c.provider, c.model) for c in candidates],

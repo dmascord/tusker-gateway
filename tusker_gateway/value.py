@@ -276,35 +276,72 @@ class RouteCostModel:
     def __init__(self, catalog_registry: Any | None = None):
         self._registry = catalog_registry
         self._rates: dict[tuple[str, str], tuple[float | None, float | None]] = {}
-        self._cached_at = 0.0
+        # None means "never built": an empty snapshot is a valid cache
+        # entry and must also live for the TTL (the previous
+        # `if self._rates` guard re-ran the refresh on every rates()
+        # call whenever pricing was empty).
+        self._cached_at: float | None = None
         self._lock = threading.Lock()
 
-    def _refresh(self) -> None:
-        now = time.monotonic()
-        if self._rates and now - self._cached_at < _COST_CACHE_TTL_SECS:
-            return
-        rates: dict[tuple[str, str], tuple[float | None, float | None]] = {}
-        entries_for = getattr(self._registry, "entries_for", None) if self._registry else None
-        if callable(entries_for):
-            providers_attr = getattr(self._registry, "providers", None)
-            if callable(providers_attr):
-                provider_names = list(providers_attr())
-            elif isinstance(providers_attr, dict):
-                provider_names = list(providers_attr)
-                provider_names = list(providers_attr)
-            for provider in provider_names:
-                try:
-                    entries = entries_for(provider) or []
-                except Exception:
-                    continue
-                for entry in entries:
-                    rates[(provider, entry.model)] = (
-                        entry.cost_input,
-                        entry.cost_output,
-                    )
+    def bind_registry(self, catalog_registry: Any | None) -> None:
+        """Attach the catalog registry after construction.
+
+        PoolManager is constructed before the app assigns its catalog
+        registry, so the cost model built in __post_init__ starts with
+        no registry; binding here (and invalidating the snapshot) makes
+        list pricing reachable for value scoring and pacing.
+        """
         with self._lock:
+            self._registry = catalog_registry
+            self._rates = {}
+            self._cached_at = None
+
+    def _fresh_locked(self) -> bool:
+        return (
+            self._cached_at is not None
+            and time.monotonic() - self._cached_at < _COST_CACHE_TTL_SECS
+        )
+
+    def _refresh(self) -> None:
+        if self._fresh_locked():
+            return
+        # Single-flight: selection threads all miss together on TTL
+        # expiry; holding the lock across the build (with a recheck)
+        # makes exactly one thread rebuild while the rest wait and
+        # then reuse the fresh snapshot.
+        with self._lock:
+            if self._fresh_locked():
+                return
+            rates: dict[tuple[str, str], tuple[float | None, float | None]] = {}
+            entries_for = getattr(self._registry, "entries_for", None) if self._registry else None
+            if callable(entries_for):
+                providers_attr = getattr(self._registry, "providers", None)
+                if callable(providers_attr):
+                    provider_names = list(providers_attr())
+                elif isinstance(providers_attr, dict):
+                    provider_names = list(providers_attr)
+                elif isinstance(providers_attr, (list, tuple, set)):
+                    provider_names = list(providers_attr)
+                else:
+                    # No usable provider enumeration (e.g. a minimal
+                    # entries_for-only registry): fall back to the
+                    # client's registry keys when present, else no
+                    # pricing snapshot rather than raising.
+                    provider_names = list(
+                        getattr(self._registry, "_clients", {}) or []
+                    )
+                for provider in provider_names:
+                    try:
+                        entries = entries_for(provider) or []
+                    except Exception:
+                        continue
+                    for entry in entries:
+                        rates[(provider, entry.model)] = (
+                            entry.cost_input,
+                            entry.cost_output,
+                        )
             self._rates = rates
-            self._cached_at = now
+            self._cached_at = time.monotonic()
 
     def rates(self, provider: str, model: str) -> tuple[float | None, float | None]:
         """Return (cost_input, cost_output) per 1M tokens, or (None, None)."""
@@ -352,23 +389,24 @@ class UsageMix:
         if self._db is None:
             return DEFAULT_INPUT_FRACTION
         now = time.monotonic()
+        # Single-flight under the lock, like the pacer spend snapshot:
+        # concurrent selection threads share one status query per TTL.
         with self._lock:
             if self._cached is not None and now - self._cached_at < _MIX_CACHE_TTL_SECS:
                 if self._cached[1] > 0:
                     return self._cached[0] / self._cached[1]
                 return DEFAULT_INPUT_FRACTION
-        try:
-            status = self._db.status()
-        except Exception:
-            return DEFAULT_INPUT_FRACTION
-        prompt = 0
-        completion = 0
-        for group in (status or {}).get("groups", {}).values():
-            prompt += int(group.get("prompt_tokens", 0))
-            completion += int(group.get("completion_tokens", 0))
-        with self._lock:
+            try:
+                status = self._db.status()
+            except Exception:
+                return DEFAULT_INPUT_FRACTION
+            prompt = 0
+            completion = 0
+            for group in (status or {}).get("groups", {}).values():
+                prompt += int(group.get("prompt_tokens", 0))
+                completion += int(group.get("completion_tokens", 0))
             self._cached = (float(prompt), float(completion))
-            self._cached_at = now
+            self._cached_at = time.monotonic()
         if completion + prompt == 0:
             return DEFAULT_INPUT_FRACTION
         return prompt / (prompt + completion)
@@ -422,21 +460,31 @@ class BudgetPacer:
         self._threshold = min(max(threshold, 0.1), 1.0)
         self._input_fraction = input_fraction
         self._cache: dict[str, dict[str, float]] = {}
-        self._cached_at = 0.0
+        self._cached_at: float | None = None
         self._lock = threading.Lock()
 
     def _spend_by_provider(self) -> dict[str, float]:
         """List-price USD spend by provider, route and supported window."""
         now = time.monotonic()
         with self._lock:
-            if self._cache and now - self._cached_at < _MIX_CACHE_TTL_SECS:
+            if self._cached_at is not None and now - self._cached_at < _MIX_CACHE_TTL_SECS:
                 return self._cache
-        if self._db is None:
-            return {}
-        try:
-            rows = self._db.window_spend_rows()
-        except Exception:
-            return {}
+            # Single-flight: selection threads used to re-query and
+            # re-walk the full usage ledger concurrently on TTL expiry.
+            # Holding the lock across the compute makes one thread do
+            # the work while the rest reuse the fresh snapshot.
+            if self._db is None:
+                return {}
+            try:
+                rows = self._db.window_spend_rows()
+            except Exception:
+                return {}
+            spend = self._accumulate_spend(rows)
+            self._cache = spend
+            self._cached_at = time.monotonic()
+            return spend
+
+    def _accumulate_spend(self, rows: Any) -> dict[str, float]:
         # rows: [(provider, model, usage_day, prompt_tokens, completion_tokens)]
         week_ago = time.time() - 7 * 86400
         five_hours_ago = time.time() - 5 * 3600
@@ -477,9 +525,6 @@ class BudgetPacer:
                 spend["__5h__" + provider] += usd
                 route_5h_key = f"__5h_route__{provider}/{model}".lower()
                 spend[route_5h_key] = spend.get(route_5h_key, 0.0) + usd
-        with self._lock:
-            self._cache = spend
-            self._cached_at = now
         return spend
 
     def _factor(self, spend: float, limit: float | None) -> float:
