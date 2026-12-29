@@ -5628,20 +5628,6 @@ def _protocol_attempt_diagnostics(
 
 
 
-def _allows_qualification_breaker_probe(request: web.Request | None) -> bool:
-    """Allow maintenance probes to test an OPEN route once.
-
-    Qualification runs inside the gateway pod and marks its requests with a
-    private header. Restricting the override to loopback prevents an
-    authenticated external client from using that header to bypass a route's
-    circuit breaker.
-    """
-    headers = getattr(request, "headers", None) if request is not None else None
-    if not headers or not headers.get("X-Tusker-Tool-Qualification"):
-        return False
-    return getattr(request, "remote", None) in {"127.0.0.1", "::1"}
-
-
 _QUALIFICATION_PROBE_HEADERS = (
     "X-Tusker-Tool-Qualification",
     "X-Tusker-Modality-Qualification",
@@ -5664,6 +5650,17 @@ def _is_loopback_qualification_probe(request: web.Request | None) -> bool:
     if not any(headers.get(name) for name in _QUALIFICATION_PROBE_HEADERS):
         return False
     return getattr(request, "remote", None) in {"127.0.0.1", "::1"}
+
+
+def _allows_qualification_breaker_probe(request: web.Request | None) -> bool:
+    """Allow maintenance probes to test an OPEN route once.
+
+    Qualification runs inside the gateway pod and marks its requests with a
+    private header. Restricting the override to loopback prevents an
+    authenticated external client from using that header to bypass a route's
+    circuit breaker.
+    """
+    return _is_loopback_qualification_probe(request)
 
 
 async def _call_with_pool_fallback(

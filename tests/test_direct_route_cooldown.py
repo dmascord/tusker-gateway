@@ -16,7 +16,10 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from tusker_gateway.cooldown import CooldownTracker, global_tracker
-from tusker_gateway.endpoints import _is_loopback_qualification_probe
+from tusker_gateway.endpoints import (
+    _allows_qualification_breaker_probe,
+    _is_loopback_qualification_probe,
+)
 
 from .conftest import HEADERS_AUTH
 
@@ -196,3 +199,19 @@ def test_external_qualification_header_is_not_exempt():
 
 def test_request_without_qualification_header_is_not_exempt():
     assert _is_loopback_qualification_probe(_request({})) is False
+
+
+def test_all_loopback_qualification_headers_may_probe_open_breaker():
+    for header in (
+        "X-Tusker-Tool-Qualification",
+        "X-Tusker-Modality-Qualification",
+        "X-Tusker-Structured-Qualification",
+    ):
+        assert _allows_qualification_breaker_probe(_request({header: "v1"})) is True
+    assert _allows_qualification_breaker_probe(_request({})) is False
+    assert (
+        _allows_qualification_breaker_probe(
+            _request({"X-Tusker-Modality-Qualification": "v1"}, remote="10.0.0.5")
+        )
+        is False
+    )
