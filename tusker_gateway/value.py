@@ -615,6 +615,7 @@ def score_candidates(
     cost_model: RouteCostModel,
     input_fraction: float,
     pacer: BudgetPacer | None,
+    quota_remaining: dict[str, float] | None = None,
     quality_weight: float = DEFAULT_QUALITY_WEIGHT,
     value_weight: float = DEFAULT_VALUE_WEIGHT,
     speed_weight: float = DEFAULT_SPEED_WEIGHT,
@@ -635,6 +636,12 @@ def score_candidates(
             model.strip().lower(), (plan.model_plans or {}).get("*", {})
         )
         model_multiplier = float(model_plan.get("multiplier", plan.multiplier))
+        # A live subscription quota is a temporary effective-cost discount.
+        # Model list prices still decide relative value within that provider;
+        # the discount fades linearly as its included quota is consumed.
+        remaining = (quota_remaining or {}).get(provider)
+        if remaining is not None:
+            model_multiplier *= max(0.1, 1.0 - 0.9 * min(max(remaining, 0.0), 1.0))
         quality = float(quality_scores.get(pair, 40.0))
         intel_prior = intel.prior_by_slug(normalize_slug(model), ranks_by_slug)
         if cost_model.has_pricing(provider, model):

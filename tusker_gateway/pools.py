@@ -386,6 +386,8 @@ class PoolManager:
     _value_cost_model: RouteCostModel = field(default_factory=RouteCostModel)
     _value_usage_mix: UsageMix = field(default_factory=lambda: UsageMix(None))
     _value_pacer: BudgetPacer | None = None
+    # provider -> (remaining quota fraction, monotonic refresh time)
+    _provider_quota: dict[str, tuple[float, float]] = field(default_factory=dict)
     # Optional catalog registry — when set, PoolManager.extend_pools_with_catalog()
     # merges catalog-known models into the allowlist. See catalog.py.
     catalog_registry: object | None = None
@@ -2405,6 +2407,11 @@ class PoolManager:
                 cost_model=self._value_cost_model,
                 input_fraction=self._value_usage_mix.input_fraction(pool_name),
                 pacer=self._value_pacer,
+                quota_remaining={
+                    provider: remaining
+                    for provider, (remaining, refreshed_at) in self._provider_quota.items()
+                    if time.monotonic() - refreshed_at <= 300.0
+                },
             )
             value_ranked = sorted(
                 value_scores, key=lambda s: s.final, reverse=True

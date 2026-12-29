@@ -50,6 +50,13 @@ candidates, not gateway compute.
   evidence (neutral speed), never to a failed selection.
 - `BudgetPacer` counts today's row toward the 5h window in full, matching
   its documented intent at daily granularity.
+- MiniMax value routing reads the provider's M Plan interval and weekly usage
+  percentages every 60 seconds. A fresh remaining-quota fraction discounts
+  its published model prices; the discount expires after five minutes without
+  a successful refresh. The provider's own meter replaces guessed MiniMax
+  dollar windows, while per-model price, quality, and measured latency still
+  rank the MiniMax models. Other providers retain only their verified plan
+  settings until an authoritative quota source is available.
 
 Regression coverage: `test_avg_latencies_uses_the_recent_quality_window`,
 `test_avg_latencies_reuses_the_rank_cache`,

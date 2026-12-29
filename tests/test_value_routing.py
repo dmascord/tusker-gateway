@@ -35,6 +35,7 @@ from tusker_gateway.value import (
     shadow_comparison_snapshot,
     value_routing_mode,
 )
+from tusker_gateway.provider_quota import minimax_remaining_fraction
 
 
 class _FakeEntry:
@@ -132,6 +133,17 @@ def test_provider_plans_must_be_an_object():
     assert load_provider_plans({"provider_plans": ["a", "b"]}) == {}
 
 
+def test_minimax_quota_snapshot_uses_tighter_live_window():
+    assert minimax_remaining_fraction({
+        "base_resp": {"status_code": 0},
+        "model_remains": [{
+            "current_interval_used_percent": "1%",
+            "current_weekly_used_percent": "20%",
+        }],
+    }) == pytest.approx(0.8)
+    assert minimax_remaining_fraction({"base_resp": {"status_code": 1}}) is None
+
+
 # ---------------------------------------------------------------------------
 # Intel prior
 # ---------------------------------------------------------------------------
@@ -160,6 +172,31 @@ def test_blended_cost_applies_plan_multiplier():
         "p", "m", multiplier=0.1, input_fraction=1.0
     )
     assert cost == pytest.approx(1.0)
+
+
+def test_live_subscription_quota_improves_provider_value_without_model_plan():
+    registry = _FakeRegistry({
+        "minimax": [_FakeEntry("MiniMax-M3.1-Flash", 1.0, 2.0)],
+        "payg": [_FakeEntry("m", 1.0, 2.0)],
+    })
+    model = RouteCostModel(registry)
+    base = score_candidates(
+        pool_name="code",
+        candidates=[("minimax", "MiniMax-M3.1-Flash"), ("payg", "m")],
+        quality_scores={("minimax", "MiniMax-M3.1-Flash"): 80, ("payg", "m"): 80},
+        latency_ms={}, plans={}, intel=IntelPrior(), ranks_by_slug={},
+        cost_model=model, input_fraction=0.75, pacer=None,
+    )
+    quota = score_candidates(
+        pool_name="code",
+        candidates=[("minimax", "MiniMax-M3.1-Flash"), ("payg", "m")],
+        quality_scores={("minimax", "MiniMax-M3.1-Flash"): 80, ("payg", "m"): 80},
+        latency_ms={}, plans={}, intel=IntelPrior(), ranks_by_slug={},
+        cost_model=model, input_fraction=0.75, pacer=None,
+        quota_remaining={"minimax": 0.99},
+    )
+    assert quota[0].final > base[0].final
+    assert quota[1].final < base[1].final
 
 
 def test_unknown_pricing_uses_demotion_fallback_cost():
