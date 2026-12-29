@@ -442,6 +442,7 @@ class BudgetPacer:
         five_hours_ago = time.time() - 5 * 3600
         spend: dict[str, float] = {}
         month_start = time.strftime("%Y-%m-01", time.gmtime())
+        today = time.strftime("%Y-%m-%d", time.gmtime())
         for provider, model, day, prompt, completion in rows:
             ts = _parse_usage_day(day)
             if ts is None:
@@ -466,11 +467,12 @@ class BudgetPacer:
                 spend[route_week_key] = spend.get(route_week_key, 0.0) + usd
             route_month_key = f"__month_route__{provider}/{model}".lower()
             spend[route_month_key] = spend.get(route_month_key, 0.0) + usd
-            # 5-hour window only counts today's rows within 5h; daily
-            # granularity means the whole of today counts when today
-            # started within 5h of now, else the row is stale for 5h math.
-            # Conservative: count today fully when today is the current day.
-            if ts >= five_hours_ago:
+            # 5-hour window at daily granularity: today's row is the
+            # current partial day's spend, so it always counts in full.
+            # The earlier `ts >= five_hours_ago` check compared against
+            # today's *start* (ts is midnight), so after 05:00 UTC no row
+            # ever qualified and the 5h window silently never decayed.
+            if ts >= five_hours_ago or day == today:
                 spend.setdefault("__5h__" + provider, 0.0)
                 spend["__5h__" + provider] += usd
                 route_5h_key = f"__5h_route__{provider}/{model}".lower()

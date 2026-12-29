@@ -728,6 +728,17 @@ spec:
           value: '30'
         - name: TUSKER_UPSTREAM_SOCK_READ_SECS
           value: '90'
+        # Per-attempt idle budget, aligned with the 90s socket read window
+        # above. The code default (45s) is a *total* cap for attempts that
+        # produce no chunks — non-streaming completions and silent
+        # reasoning phases — so a healthy upstream needing 45-90s to its
+        # first byte was cancelled and the request walked the failover
+        # chain, burning the whole 300s aggregate budget before failing
+        # (2026-12-29: most code-pool chats ended at the aggregate cap
+        # after serial 45s idle timeouts). The aggregate budget below
+        # still bounds the chain; per-provider overrides only extend this.
+        - name: TUSKER_PROVIDER_ATTEMPT_TIMEOUT_SECS
+          value: '90'
         # Local Ollama/MLX Mac cold model loads need up to 240s before the
         # first byte. The Kilo gateway's auto-free router can buffer its
         # non-streamed completion for tens of seconds, so it needs a longer

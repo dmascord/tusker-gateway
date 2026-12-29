@@ -491,3 +491,54 @@ def test_quality_prune_events_keeps_window_and_removes_old():
         assert after == before - removed
         assert kept == 2
         assert window_rows == quality_module.QUALITY_WINDOW
+
+
+def test_avg_latencies_uses_the_recent_quality_window():
+    """Value routing needs the same last-N latency evidence as the score.
+
+    The score recompute averages latency over the newest QUALITY_WINDOW
+    events; avg_latencies must use that window, not all history, so stale
+    slow evidence does not demote a route that has since recovered.
+    """
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db = QualityDB(os.path.join(tmpdir, "test.db"))
+        for _ in range(5):
+            db.record("p1", "m1", True, 10000.0)
+        for _ in range(QUALITY_WINDOW):
+            db.record("p1", "m1", True, 100.0)
+        db.record("p2", "m2", True, 300.0)
+        db.record("p2", "m2", False, 600.0)
+
+        latencies = db.avg_latencies([("p1", "m1"), ("p2", "m2"), ("p3", "m3")])
+
+        assert latencies == {("p1", "m1"): 100.0, ("p2", "m2"): 450.0}
+
+
+def test_avg_latencies_reuses_the_rank_cache(monkeypatch):
+    """Failover attempts shrink the candidate set; latency reads must cache.
+
+    Selection reads latencies after rank() on every attempt, so a subset
+    read within the rank TTL must reuse the cached evidence instead of
+    issuing fresh queries per attempt.
+    """
+    from tusker_gateway import storage
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db = QualityDB(os.path.join(tmpdir, "test.db"))
+        db.record("p1", "m1", True, 1000.0)
+        db.record("p2", "m2", True, 2000.0)
+        candidates = [("p1", "m1"), ("p2", "m2")]
+        db.rank(candidates)
+
+        executed: list[str] = []
+        real_execute = storage.DatabaseConnection.execute
+
+        def counting_execute(self, sql, parameters=()):
+            executed.append(sql)
+            return real_execute(self, sql, parameters)
+
+        monkeypatch.setattr(storage.DatabaseConnection, "execute", counting_execute)
+        latencies = db.avg_latencies([("p1", "m1")])
+
+        assert executed == [], "cached latencies must not re-read the store"
+        assert latencies == {("p1", "m1"): 1000.0}

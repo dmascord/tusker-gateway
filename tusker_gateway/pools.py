@@ -2375,11 +2375,27 @@ class PoolManager:
                 (provider, model): float(score)
                 for provider, model, score in quality_list
             }
+            # Feed measured window latencies into the speed term. Passing {}
+            # here scored every candidate at the neutral speed, so the
+            # latency term never differentiated routes; the read shares
+            # rank()'s cache, so selection adds no extra store round trip.
+            # Any failure degrades to unknown evidence, never to a failed
+            # selection.
+            try:
+                measured_latencies = (
+                    self._quality.avg_latencies(
+                        [(c.provider, c.model) for c in candidates]
+                    )
+                    if self._quality is not None
+                    else {}
+                )
+            except Exception:
+                measured_latencies = {}
             value_scores = score_candidates(
                 pool_name=pool_name,
                 candidates=[(c.provider, c.model) for c in candidates],
                 quality_scores=quality_by_pair,
-                latency_ms={},
+                latency_ms=measured_latencies,
                 plans=self._value_plans,
                 intel=self._value_intel,
                 ranks_by_slug={

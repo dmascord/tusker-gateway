@@ -66,6 +66,7 @@ Read in order when picking up the repo:
 | `docs/incidents/2026-12-24-structured-auth-status-valueerror.md` | Structured qualification passed probe verdict `auth_failed` into `ModelCapabilityDB.record`, raising `ValueError` and aborting the whole privacy batch; auth failures persist as `unavailable` with `failure_class=auth`, and composite qualification now records/skips durable auth failures too. |
 | `docs/incidents/2026-12-26-redaction-mutated-alias-shape.md` | Model-mutated aliases outside base32 (`8kkth…`) bypassed the reserved `.redact.invalid` shape check and were re-sealed as ordinary emails; reserve the whole domain and log broken aliases on response restore too. |
 |`docs/incidents/2026-12-28-muse-subscription-billing.md`|Muse Code subscription billing: the pay-per-token `meta` provider is blacklisted (`meta/*`), and the subscription is spent through the official Muse Code CLI in the `tusker-muse-worker` worker (Meta attestation gates agent tool surfaces).|
+|`docs/incidents/2026-12-29-attempt-budget-value-latency.md`|Code chats burning the 300s aggregate budget: 45s attempt idle budget undercut the 90s socket read; value routing passed empty latencies so its speed term was dead; pacer 5h window never engaged after 05:00 UTC.|
 | `TODO.md` | Active cross-session work items. |
 
 

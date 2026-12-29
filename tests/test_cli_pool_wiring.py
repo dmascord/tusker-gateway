@@ -111,3 +111,18 @@ def test_codex_gpt_6_luna_is_a_static_route_in_code_and_privacy():
     # weight reduces its selection probability within the top quality tier.
     assert privacy_routes[("openai-codex", "gpt-6-luna")]["weight"] == 0.05
     assert privacy_routes[("mlx-mac", "qwen3.8-27b")]["weight"] == 1.0
+
+
+def test_production_attempt_idle_budget_matches_upstream_sock_read():
+    """The per-attempt idle budget must not undercut the socket read window.
+
+    Production sets TUSKER_UPSTREAM_SOCK_READ_SECS=90, but the attempt
+    budget defaulted to 45s, so a healthy silent upstream (non-streaming
+    completion or a reasoning phase with no chunks) was cancelled at 45s
+    and the request walked the failover chain burning the whole 300s
+    aggregate budget. The env default is the production knob; pin it here
+    so the two windows cannot drift apart again silently.
+    """
+    env = _deployment_env()
+    assert env["TUSKER_UPSTREAM_SOCK_READ_SECS"]["value"] == "90"
+    assert env["TUSKER_PROVIDER_ATTEMPT_TIMEOUT_SECS"]["value"] == "90"

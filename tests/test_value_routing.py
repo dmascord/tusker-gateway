@@ -543,3 +543,40 @@ def test_off_mode_skips_value_scoring(tmp_path, monkeypatch):
         plans={"alpha": {"multiplier": 0.01}},
     )
     assert manager.select("code") is not None
+
+
+def test_actual_mode_passes_measured_latencies_to_value_scoring(
+    tmp_path, monkeypatch
+):
+    """Pool selection must feed real latencies into the value speed term.
+
+    Regression: select() passed latency_ms={} unconditionally, so every
+    candidate scored the neutral speed (0.5) and the latency term of the
+    value ranking never differentiated a 45s route from a 200ms one.
+    """
+    import tusker_gateway.pools as pools_module
+
+    monkeypatch.setenv("TUSKER_VALUE_ROUTING", "actual")
+    manager = _manager(tmp_path)
+    quality = QualityDB(str(tmp_path / "quality.db"))
+    quality.record("alpha", "m1", True, 45000.0)
+    quality.record("beta", "m2", True, 200.0)
+    manager._quality = quality
+
+    captured: dict = {}
+    real_score_candidates = pools_module.score_candidates
+
+    def capturing_score_candidates(**kwargs):
+        captured.update(kwargs)
+        return real_score_candidates(**kwargs)
+
+    monkeypatch.setattr(
+        pools_module, "score_candidates", capturing_score_candidates
+    )
+    picked = manager.select("code")
+
+    assert picked is not None
+    assert captured.get("latency_ms") == {
+        ("alpha", "m1"): 45000.0,
+        ("beta", "m2"): 200.0,
+    }
