@@ -610,11 +610,11 @@ def create_app() -> web.Application:
                 minimax_quota_refresh_loop(
                     app["http_session"], stop_event, pool_manager,
                     lambda: app["config"],
-                    interval_secs=float(os.environ.get("TUSKER_PROVIDER_QUOTA_REFRESH_SECS", "60")),
+                    interval_secs=float(os.environ.get("TUSKER_PROVIDER_QUOTA_REFRESH_SECS", "300")),
                 ),
                 name="provider-quota-refresh",
             )
-            startup_log.info("provider quota refresh task started provider=minimax")
+            startup_log.info("provider quota refresh task started provider=minimax interval=300s")
 
         # Start config store live-reload poller when DB-backed config is enabled.
         config_runtime = app.get("config_runtime")

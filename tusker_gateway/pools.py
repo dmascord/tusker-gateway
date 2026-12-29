@@ -2421,7 +2421,7 @@ class PoolManager:
                 quota_remaining={
                     provider: remaining
                     for provider, (remaining, refreshed_at) in self._provider_quota.items()
-                    if time.monotonic() - refreshed_at <= 300.0
+                    if time.monotonic() - refreshed_at <= 600.0
                 },
             )
             value_ranked = sorted(

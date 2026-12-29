@@ -51,8 +51,8 @@ candidates, not gateway compute.
 - `BudgetPacer` counts today's row toward the 5h window in full, matching
   its documented intent at daily granularity.
 - MiniMax value routing reads the provider's M Plan interval and weekly usage
-  percentages every 60 seconds. A fresh remaining-quota fraction discounts
-  its published model prices; the discount expires after five minutes without
+  percentages every five minutes. A fresh remaining-quota fraction discounts
+  its published model prices; the discount expires after ten minutes without
   a successful refresh. The provider's own meter replaces guessed MiniMax
   dollar windows, while per-model price, quality, and measured latency still
   rank the MiniMax models. Other providers retain only their verified plan

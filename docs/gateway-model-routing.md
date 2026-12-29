@@ -36,11 +36,11 @@ their price is missing. Subscription-window spend comes from the provider
 usage ledger at list price. Pacing decays only the value term and withholds a
 route after a configured window is exhausted.
 
-MiniMax quota is read from its M Plan usage endpoint once per minute. A fresh
+MiniMax quota is read from its M Plan usage endpoint every five minutes. A fresh
 snapshot supplies one provider-level remaining-quota fraction; it temporarily
 discounts MiniMax's published model prices, fading linearly as quota is used.
 Published prices still order models within MiniMax alongside measured quality
-and latency. The snapshot expires after five minutes, and an unavailable read
+and latency. The snapshot expires after ten minutes, and an unavailable read
 removes the discount. Provider/model cooldowns remain the immediate gate for
 upstream quota and availability errors. Other providers keep their existing
 verified plan multipliers until an authoritative live quota signal is wired;
