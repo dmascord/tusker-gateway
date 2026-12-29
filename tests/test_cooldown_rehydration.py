@@ -171,3 +171,36 @@ def test_hydrate_providers_caps_a_fresh_oversized_provider_window(tmp_path):
 
     remaining = tracker.remaining_cooldown_seconds("ollama-cloud", "any-model")
     assert 0 < remaining <= provider_wide_cooldown_cap()
+
+
+def test_model_scoped_provider_mirror_does_not_reanchor_legacy_row(tmp_path):
+    """A later model cooldown must not turn an expired capped mirror into a
+    fresh 24h provider quarantine for non-model-scoped providers."""
+    store = _store(tmp_path)
+    store.record_provider("workers-ai", 26 * 86400)
+    _age_provider_row(tmp_path, "workers-ai", 3 * 86400)
+
+    # A later short cooldown writes a capped mirror; this must not bump
+    # updated_at back to now and revive the provider-wide quarantine.
+    store.record("workers-ai", "some/model", 120)
+
+    tracker = CooldownTracker()
+    store.rehydrate(tracker)
+
+    # The 120s model cooldown legitimately mirrors for 120s; the legacy 26-day
+    # row must not re-anchor it to a fresh ~24h provider-wide window.
+    remaining = tracker.remaining_cooldown_seconds("workers-ai", "any-model")
+    assert remaining <= 150
+
+
+def test_purge_expired_removes_legacy_provider_row_by_cap(tmp_path):
+    store = _store(tmp_path)
+    store.record_provider("workers-ai", 26 * 86400)
+    _age_provider_row(tmp_path, "workers-ai", 3 * 86400)
+
+    deleted = store.purge_expired()
+
+    assert deleted >= 1
+    tracker = CooldownTracker()
+    store.hydrate_providers(tracker)
+    assert not tracker.is_cooldown("workers-ai", "any-model")

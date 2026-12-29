@@ -2319,6 +2319,19 @@ def test_language_restricted_chat_models_are_not_general_candidates():
     assert is_general_chat_model("groq", "groq/compound-mini") is True
 
 
+def test_media_generation_models_are_not_general_candidates():
+    assert is_general_chat_model("google", "models/lyria-3-clip-preview") is False
+    assert is_general_chat_model("google", "models/lyria-3-pro-preview") is False
+    assert is_general_chat_model("google", "models/lyria-4") is False
+    assert is_general_chat_model("github-copilot", "gpt-image-2.5-flare") is False
+    # Narrow provider/model-scoped omni exclusions; do not block legitimate
+    # chat models whose names contain "omni".
+    assert is_general_chat_model("google", "models/gemini-omni-1.1-flash") is False
+    assert is_general_chat_model("workers-ai", "@cf/cloudflare/clef-omni") is False
+    assert is_general_chat_model("openrouter", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free") is True
+    assert is_general_chat_model("commandcode", "Qwen/Qwen3.8-Omni-Flash") is True
+
+
 def test_selection_filters_catalog_models_without_tools_or_images():
     with tempfile.TemporaryDirectory() as tmpdir:
         manager = PoolManager(

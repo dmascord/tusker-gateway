@@ -195,8 +195,26 @@ def is_general_chat_model(provider: str, model: str) -> bool:
     # mention images. Keep this provider-specific to avoid filtering valid
     # OpenRouter/chat slugs such as a test or vision model named ``tool-image``.
     if normalized_provider == "google" and re.search(
-        r"(?:^|[/._:-])image(?:$|[/._:-])", normalized_model,
+        r"(?:^|[/._:-])(?:image|lyria)(?:$|[/._:-])", normalized_model,
     ):
+        return False
+    # Image-generation model families (e.g. gpt-image-*, dall-e-*) are not
+    # chat backends. Keep the match narrow to avoid filtering vision-capable
+    # chat models whose slugs merely contain "image" as a capability hint.
+    if re.search(
+        r"(?:^|[/._:-])(?:gpt-image(?:[-_.].*)?|dall[-_.]?e(?:[-_.].*)?|chatgpt-image(?:[-_.].*)?)$",
+        normalized_model,
+    ):
+        return False
+    # Provider/model-scoped exclusions for ambiguous non-chat omni endpoints.
+    # Keep this narrow: "omni" appears in legitimate chat model names
+    # (e.g. Nemotron *-omni-*, Qwen Omni), so only block confirmed
+    # provider-specific non-general-chat IDs.
+    if (normalized_provider, normalized_model) in {
+        ("workers-ai", "@cf/cloudflare/clef-omni"),
+    }:
+        return False
+    if normalized_provider == "google" and "gemini-omni" in normalized_model:
         return False
     return _SPECIAL_PURPOSE_MODEL_RE.search(normalized_model) is None
 

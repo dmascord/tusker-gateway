@@ -5748,12 +5748,23 @@ async def _call_with_pool_fallback(
             )
 
         # Explicit provider/model routes bypass pool selection, so enforce
-        # the same cooldown gate here before dispatching upstream. Maintenance
-        # probes remain an explicit recovery check and are handled by their
-        # own qualification filters.
+        # the same cooldown/permanent-failure gates here before dispatching
+        # upstream. Maintenance probes remain an explicit recovery check and
+        # are handled by their own qualification filters.
         if not _is_loopback_qualification_probe(request):
-            from tusker_gateway.cooldown import cooldown_gate_error
+            from tusker_gateway.cooldown import cooldown_gate_error, is_permanently_failed
 
+            if is_permanently_failed(provider, model):
+                if request is not None:
+                    set_access_log_context(
+                        request,
+                        failure_class="permanent_failure",
+                        error_detail=f"{provider}/{model} is permanently unavailable",
+                    )
+                raise BadRequestError(
+                    f"provider route {provider}/{model} is permanently unavailable",
+                    code="provider_route_unavailable",
+                )
             cooldown_error = cooldown_gate_error(provider, model)
             if cooldown_error is not None:
                 if request is not None:

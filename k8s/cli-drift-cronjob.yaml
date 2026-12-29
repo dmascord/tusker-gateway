@@ -145,7 +145,7 @@ spec:
             - name: CLAUDE_CODE_CLI_VERSION
               value: "2.1.358"
             - name: OPENCODE_CLI_VERSION
-              value: "2.6.7"
+              value: "2.7.0"
             volumeMounts:
             - name: script
               mountPath: /check

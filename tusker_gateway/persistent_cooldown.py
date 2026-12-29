@@ -132,7 +132,14 @@ class PersistentCooldownStore:
         until_epoch: float,
         updated_at: float,
     ) -> None:
-        """Store the longest active provider-wide cooldown."""
+        """Store the longest active provider-wide cooldown.
+
+        Only advance ``updated_at`` when the window is actually extended. A
+        shorter/later mirror must not re-anchor ``updated_at`` to now, because
+        hydration caps legacy oversized rows at ``updated_at + cap``; bumping
+        the anchor would turn an already-capped row into a fresh cap-length
+        quarantine (and ``purge_expired`` keys off the raw ``until_epoch``).
+        """
         greatest = "GREATEST" if getattr(conn, "is_postgres", False) else "MAX"
         conn.execute(
             f"""
@@ -140,7 +147,11 @@ class PersistentCooldownStore:
             VALUES (?, ?, ?)
             ON CONFLICT(provider) DO UPDATE SET
                 until_epoch = {greatest}(provider_cooldowns.until_epoch, excluded.until_epoch),
-                updated_at = excluded.updated_at
+                updated_at = CASE
+                    WHEN excluded.until_epoch > provider_cooldowns.until_epoch
+                    THEN excluded.updated_at
+                    ELSE provider_cooldowns.updated_at
+                END
             """,
             (provider, until_epoch, updated_at),
         )
@@ -273,17 +284,27 @@ class PersistentCooldownStore:
 
     def purge_expired(self) -> int:
         """Remove cooldown rows whose window has elapsed. Returns deleted count."""
+        now = time.time()
+        cap = provider_wide_cooldown_cap()
         with self._connect() as conn:
             cur = conn.execute(
-                "DELETE FROM cooldowns WHERE until_epoch <= ?", (time.time(),)
+                "DELETE FROM cooldowns WHERE until_epoch <= ?", (now,)
             )
             group_cur = conn.execute(
                 "DELETE FROM capacity_group_cooldowns WHERE until_epoch <= ?",
-                (time.time(),),
+                (now,),
             )
+            # Provider rows written before mirror capping can keep a raw
+            # ``until_epoch`` far in the future while ``updated_at + cap`` has
+            # already elapsed. Those rows are inert after hydration but would
+            # otherwise live forever and can be re-anchored by a bad upsert.
             provider_cur = conn.execute(
-                "DELETE FROM provider_cooldowns WHERE until_epoch <= ?",
-                (time.time(),),
+                """
+                DELETE FROM provider_cooldowns
+                WHERE until_epoch <= ?
+                   OR (COALESCE(updated_at, 0) + ?) <= ?
+                """,
+                (now, cap, now),
             )
             conn.commit()
         count = cur.rowcount + group_cur.rowcount + provider_cur.rowcount
@@ -405,7 +426,8 @@ class PersistentCooldownStore:
             ):
                 if expires_at is not None and expires_at <= now:
                     continue
-                mark_permanently_failed(provider, model)
+                remaining = (expires_at - now) if expires_at is not None else None
+                mark_permanently_failed(provider, model, seconds=remaining)
                 loaded += 1
         logger.info('hydrated %d permanent failure markers from store', loaded)
         return loaded

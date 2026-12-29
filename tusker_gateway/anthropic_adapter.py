@@ -30,7 +30,7 @@ from aiohttp import web
 from tusker_gateway import translators
 from tusker_gateway.budget import BudgetTracker
 from tusker_gateway.circuit_breaker import CircuitBreaker, BreakerDecision, BreakerState
-from tusker_gateway.cooldown import cooldown_gate_error
+from tusker_gateway.cooldown import cooldown_gate_error, is_permanently_failed
 from tusker_gateway.config import provider_route_is_disabled
 from tusker_gateway.context_advisory import context_advisory_headers
 from tusker_gateway.errors import (
@@ -555,9 +555,21 @@ async def _call_with_pool_fallback_anthropic(
                 code="circuit_open",
             )
         # Explicit provider/model routes bypass pool selection, so they need
-        # the same cooldown gate the OpenAI chat path applies. Without it a
-        # quarantined route kept receiving Anthropic traffic.
+        # the same cooldown/permanent-failure gates the OpenAI chat path
+        # applies. Without them a quarantined/dead route kept receiving
+        # Anthropic traffic.
         if not _is_loopback_qualification_probe(request):
+            if is_permanently_failed(route.provider, route.model):
+                if request is not None:
+                    set_access_log_context(
+                        request,
+                        failure_class="permanent_failure",
+                        error_detail=f"{route.provider}/{route.model} is permanently unavailable",
+                    )
+                raise BadRequestError(
+                    f"provider route {route.provider}/{route.model} is permanently unavailable",
+                    code="provider_route_unavailable",
+                )
             cooldown_error = cooldown_gate_error(route.provider, route.model)
             if cooldown_error is not None:
                 if request is not None:

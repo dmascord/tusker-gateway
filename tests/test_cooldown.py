@@ -82,6 +82,32 @@ def test_permanent_failure_marker_covers_404_and_410():
         assert not is_permanently_failed(*route)
 
 
+def test_permanent_failure_hydration_honours_expiry(tmp_path):
+    """Persisted expires_at must not become an indefinite in-memory failure."""
+    import time as _time
+
+    from tusker_gateway.cooldown import is_permanently_failed
+    from tusker_gateway.persistent_cooldown import PersistentCooldownStore
+
+    store = PersistentCooldownStore(db_path=tmp_path / "cooldowns.db")
+    store.record_permanent_failure("p", "expired-model")
+    store.record_permanent_failure("p", "active-model")
+
+    # Force one row to be expired.
+    with store._connect() as conn:
+        conn.execute(
+            "UPDATE permanent_failures SET expires_at = ? WHERE model = ?",
+            (_time.time() - 10, "expired-model"),
+        )
+        conn.commit()
+
+    loaded = store.hydrate_permanent_failures()
+
+    assert loaded == 1
+    assert not is_permanently_failed("p", "expired-model")
+    assert is_permanently_failed("p", "active-model")
+
+
 def _provider_error(message: str = "boom", code: str | None = None):
     from tusker_gateway.errors import ProviderError
 

@@ -86,6 +86,32 @@ async def test_direct_route_outside_cooldown_still_dispatches(app, client):
 
 
 @pytest.mark.asyncio
+async def test_direct_route_permanently_failed_does_not_reach_upstream(app, client):
+    """A known-dead explicit route must fail locally, not dispatch upstream."""
+    from tusker_gateway.cooldown import mark_permanently_failed
+
+    mark_permanently_failed("zai", "glm-5.3-flash")
+
+    with patch(
+        "tusker_gateway.endpoints.PassthroughClient.chat",
+        new_callable=AsyncMock,
+    ) as mock_chat:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "zai/glm-5.3-flash",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+            headers=HEADERS_AUTH,
+        )
+
+    assert response.status == 400
+    mock_chat.assert_not_awaited()
+    payload = await response.json()
+    assert payload["error"]["code"] == "provider_route_unavailable"
+
+
+@pytest.mark.asyncio
 async def test_direct_route_respects_provider_wide_cooldown(app, client):
     """A provider-wide cooldown must also gate its explicit routes."""
     tracker = global_tracker()

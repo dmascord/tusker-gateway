@@ -1674,7 +1674,13 @@ class CodexTokenRotator:
             return ("all_credentials_model_unsupported", None, detail)
         if reasons == {"refresh_token_rejected"}:
             return ("all_credentials_need_reenrollment", None, detail)
-        earliest = max(0.0, min(until for _r, _l, until in states) - now)
+        non_model_states = [(r, l, u) for r, l, u in states if r != "model_unsupported"]
+        if non_model_states and all(r == "refresh_token_rejected" for r, _l, _u in non_model_states):
+            # Some seats cannot serve this model at all; the rest need
+            # re-enrollment. There is no time-based window to wait out.
+            return ("all_credentials_need_reenrollment", None, detail)
+        wait_states = non_model_states or states
+        earliest = max(0.0, min(until for _r, _l, until in wait_states) - now)
         return (
             "all_credentials_cooling",
             earliest if earliest > 0 else None,
@@ -3832,11 +3838,11 @@ class PassthroughClient:
                     detail=detail,
                 )
             if rotator is not None and rotator.model_excluded_for_all_credentials(model):
-                unsupported = ProviderError(
+                unsupported = ProviderRequestError(
                     f"Codex model {model!r} is unsupported by all configured OAuth accounts",
                     code="unsupported_model_for_credentials",
+                    upstream_status=400,
                 )
-                unsupported.upstream_status = 400
                 unsupported.upstream_body = (
                     "model is not supported by any configured Codex ChatGPT account"
                 )
