@@ -161,6 +161,8 @@ class ProviderPlan:
     # how subscription plans meter usage. None = no window (unlimited).
     window_5h_usd: float | None = None
     window_week_usd: float | None = None
+    window_month_usd: float | None = None
+    model_plans: dict[str, dict[str, float]] | None = None
     # Provider shares request data for training. Hard-masked from ZDR
     # pools regardless of zdr_ok, and surfaced in /status.
     trains_on_data: bool = False
@@ -170,8 +172,14 @@ class ProviderPlan:
     @classmethod
     def from_dict(cls, provider: str, entry: dict[str, Any]) -> "ProviderPlan":
         multiplier = float(entry.get("multiplier", 1.0))
-        if not 0.0 < multiplier <= 1.0:
-            raise ValueError(f"multiplier must be in (0, 1]: {multiplier}")
+        if not math.isfinite(multiplier) or not 0.0 < multiplier <= 1.0:
+            raise ValueError(f"multiplier must be finite and in (0, 1]: {multiplier}")
+
+        def _window_value(key: str, value: Any) -> float:
+            parsed = float(value)
+            if not math.isfinite(parsed) or parsed < 0:
+                raise ValueError(f"{key} must be a finite number >= 0: {parsed}")
+            return parsed
 
         def _window(key: str) -> float | None:
             value = entry.get(key)
@@ -182,12 +190,39 @@ class ProviderPlan:
                 raise ValueError(f"{key} must be >= 0: {parsed}")
             return parsed
 
+        raw_models = entry.get("models", {})
+        if not isinstance(raw_models, dict):
+            raise ValueError("models must be an object keyed by model slug")
+        model_plans: dict[str, dict[str, float]] = {}
+        for model, model_entry in raw_models.items():
+            if not isinstance(model_entry, dict):
+                raise ValueError(f"models[{model!r}] must be an object")
+            parsed: dict[str, float] = {}
+            if "multiplier" in model_entry:
+                model_multiplier = float(model_entry["multiplier"])
+                if not math.isfinite(model_multiplier) or not 0.0 < model_multiplier <= 1.0:
+                    raise ValueError(f"models[{model!r}].multiplier must be in (0, 1]")
+                parsed["multiplier"] = model_multiplier
+            for window_key in ("window_5h_usd", "window_week_usd", "window_month_usd"):
+                if window_key in model_entry:
+                    parsed[window_key] = _window_value(
+                        f"models[{model!r}].{window_key}", model_entry[window_key]
+                    )
+            if not parsed:
+                raise ValueError(f"models[{model!r}] must define multiplier or window_month_usd")
+            model_key = str(model).strip().lower()
+            if not model_key or model_key in model_plans:
+                raise ValueError(f"models[{model!r}] has an empty or duplicate normalized key")
+            model_plans[model_key] = parsed
+
         retention = entry.get("retention_days")
         return cls(
             provider=str(provider).strip().lower().replace("_", "-"),
             multiplier=multiplier,
             window_5h_usd=_window("window_5h_usd"),
             window_week_usd=_window("window_week_usd"),
+            window_month_usd=_window("window_month_usd"),
+            model_plans=model_plans,
             trains_on_data=bool(entry.get("trains_on_data", False)),
             retention_days=int(retention) if retention is not None else None,
         )
@@ -391,7 +426,7 @@ class BudgetPacer:
         self._lock = threading.Lock()
 
     def _spend_by_provider(self) -> dict[str, float]:
-        """List-price USD spend per provider over the open windows."""
+        """List-price USD spend by provider, route and supported window."""
         now = time.monotonic()
         with self._lock:
             if self._cache and now - self._cached_at < _MIX_CACHE_TTL_SECS:
@@ -406,11 +441,12 @@ class BudgetPacer:
         week_ago = time.time() - 7 * 86400
         five_hours_ago = time.time() - 5 * 3600
         spend: dict[str, float] = {}
+        month_start = time.strftime("%Y-%m-01", time.gmtime())
         for provider, model, day, prompt, completion in rows:
             ts = _parse_usage_day(day)
             if ts is None:
                 continue
-            if ts < week_ago:
+            if ts < week_ago and day < month_start:
                 continue
             cost_in, cost_out = self._cost_model.rates(provider, model)
             if cost_in is None or cost_out is None:
@@ -421,47 +457,83 @@ class BudgetPacer:
             )
             tokens = prompt + completion
             usd = cost * tokens / 1_000_000
-            current = spend.setdefault(provider, 0.0)
-            # Weekly window: everything in range counts.
-            spend[provider] = current + usd
+            # Month, week, and five-hour ledgers are separate accumulators.
+            if day >= month_start:
+                spend[provider] = spend.get(provider, 0.0) + usd
+            if ts >= week_ago:
+                spend[f"__week__{provider}"] = spend.get(f"__week__{provider}", 0.0) + usd
+                route_week_key = f"__week_route__{provider}/{model}".lower()
+                spend[route_week_key] = spend.get(route_week_key, 0.0) + usd
+            route_month_key = f"__month_route__{provider}/{model}".lower()
+            spend[route_month_key] = spend.get(route_month_key, 0.0) + usd
             # 5-hour window only counts today's rows within 5h; daily
             # granularity means the whole of today counts when today
             # started within 5h of now, else the row is stale for 5h math.
             # Conservative: count today fully when today is the current day.
-            if ts >= five_hours_ago or time.gmtime().tm_yday == time.gmtime(ts).tm_yday:
+            if ts >= five_hours_ago:
                 spend.setdefault("__5h__" + provider, 0.0)
                 spend["__5h__" + provider] += usd
+                route_5h_key = f"__5h_route__{provider}/{model}".lower()
+                spend[route_5h_key] = spend.get(route_5h_key, 0.0) + usd
         with self._lock:
             self._cache = spend
             self._cached_at = now
         return spend
 
-    def decay(self, plan: ProviderPlan, now: float | None = None) -> float:
-        """Return the pacing factor for one provider (1.0 = no decay)."""
-        if plan.window_5h_usd is None and plan.window_week_usd is None:
+    def _factor(self, spend: float, limit: float | None) -> float:
+        if limit is None:
             return 1.0
+        if limit <= 0 or spend >= limit:
+            return 0.0
+        if spend <= self._threshold * limit:
+            return 1.0
+        return max(0.0, (1.0 - spend / limit) / (1.0 - self._threshold))
+
+    def model_terms(
+        self, plan: ProviderPlan, model: str
+    ) -> tuple[float, float]:
+        """Resolve effective price multiplier and pacing factor for a route."""
+        model_entry = (plan.model_plans or {}).get(
+            str(model).strip().lower(),
+            (plan.model_plans or {}).get("*", {}),
+        )
+        multiplier = float(model_entry.get("multiplier", plan.multiplier))
+        if self._db is None:
+            return multiplier, 1.0
         spend = self._spend_by_provider()
-        now = now if now is not None else time.time()
-        factor = 1.0
-        for limit_key, window_spend in (
-            ("window_week_usd", spend.get(plan.provider, 0.0)),
-            ("window_5h_usd", spend.get("__5h__" + plan.provider, 0.0)),
-        ):
-            limit = getattr(plan, limit_key)
-            if limit is None or limit <= 0:
-                continue
-            ratio = window_spend / limit
-            if ratio >= 1.0:
-                return 0.0
-            if ratio > self._threshold:
-                # Linear decay from the threshold to the cap.
-                span = 1.0 - self._threshold
-                factor = min(factor, max(0.0, (1.0 - ratio) / span))
+        route = f"{plan.provider}/{str(model).strip().lower()}"
+        model_scoped = bool(model_entry)
+        route_factors = [
+            self._factor(
+                spend.get(f"__5h_route__{route}", 0.0),
+                model_entry.get("window_5h_usd", plan.window_5h_usd),
+            ),
+            self._factor(
+                spend.get(f"__week_route__{route}", 0.0),
+                model_entry.get("window_week_usd", plan.window_week_usd),
+            ),
+            self._factor(
+                spend.get(f"__month_route__{route}", 0.0),
+                model_entry.get("window_month_usd", plan.window_month_usd),
+            ),
+        ]
+        if model_scoped or plan.window_month_usd is not None:
+            return multiplier, min(route_factors)
+        # Legacy provider-level limit rows use the aggregate across its models.
+        aggregate = [
+            self._factor(spend.get("__week__" + plan.provider, 0.0), plan.window_week_usd),
+            self._factor(spend.get("__5h__" + plan.provider, 0.0), plan.window_5h_usd),
+        ]
+        return multiplier, min(aggregate)
+
+    def decay(self, plan: ProviderPlan, now: float | None = None) -> float:
+        """Return the provider-wide pacing factor for compatibility."""
+        _, factor = self.model_terms(plan, "")
         return factor
 
     def windowed_out(self, plan: ProviderPlan) -> bool:
-        """True when every configured window is exhausted for the provider."""
-        if plan.window_5h_usd is None and plan.window_week_usd is None:
+        """True when provider-level configured windows are all exhausted."""
+        if plan.window_5h_usd is None and plan.window_week_usd is None and plan.window_month_usd is None:
             return False
         return self.decay(plan) <= 0.0
 
@@ -557,13 +629,17 @@ def score_candidates(
     for pair in candidates:
         provider, model = pair
         plan = plans.get(provider) or ProviderPlan(provider=provider)
+        model_plan = (plan.model_plans or {}).get(
+            model.strip().lower(), (plan.model_plans or {}).get("*", {})
+        )
+        model_multiplier = float(model_plan.get("multiplier", plan.multiplier))
         quality = float(quality_scores.get(pair, 40.0))
         intel_prior = intel.prior_by_slug(normalize_slug(model), ranks_by_slug)
         if cost_model.has_pricing(provider, model):
             cost = cost_model.blended_cost(
                 provider,
                 model,
-                multiplier=plan.multiplier,
+                multiplier=model_multiplier,
                 input_fraction=input_fraction,
             )
             value = intel_prior / max(cost, 1e-6)
@@ -579,7 +655,10 @@ def score_candidates(
             if latency is not None
             else 0.5
         )
-        pacing = pacer.decay(plan) if pacer else 1.0
+        if pacer:
+            _, pacing = pacer.model_terms(plan, model)
+        else:
+            pacing = 1.0
         raw.append((pair, quality, intel_prior, cost, value, speed * pacing, pacing))
     # Normalize value and speed into 0-100 bands across this candidate set.
     values = [entry[4] for entry in raw]

@@ -109,11 +109,12 @@ spec:
         # rate limits, budgets, and idempotency fail explicitly with 503.
         - name: TUSKER_STATE_DATABASE_CONNECT_TIMEOUT
           value: '2'
-        # Value routing is observable but non-disruptive until explicitly enabled.
+        # Value routing ranks eligible routes by value. Plan economics
+        # remain empty until subscription windows are configured.
         - name: TUSKER_VALUE_ROUTING
-          value: 'shadow'
+          value: 'actual'
         - name: TUSKER_PROVIDER_PLANS
-          value: '{}'
+          value: '{"commandcode":{"multiplier":0.1,"window_5h_usd":20,"window_week_usd":50,"window_month_usd":100},"ollama-cloud":{"multiplier":0.3333333333333333,"window_month_usd":60},"opencode-go":{"models":{"muse-ember-1.1":{"window_month_usd":60},"deepseek-v4.1-flash":{"window_month_usd":100},"deepseek-v4.1-flash-fast":{"window_month_usd":20}}},"github-copilot-enterprise":{"models":{"*":{"window_month_usd":39}}},"openai-codex":{},"synthetic":{}}'
         - name: TUSKER_BUDGET_PACING_THRESHOLD
           value: '0.8'
         - name: TUSKER_STATE_DEGRADED_MODE

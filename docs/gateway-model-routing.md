@@ -38,6 +38,77 @@ route after a configured window is exhausted.
 
 `trains_on_data: true` is a hard privacy exclusion for ZDR pools. It does not
 affect non-private pools. Provider `zdr_ok` remains a separate required gate.
+
+Production's explicit `TUSKER_PROVIDER_PLANS` entries are:
+
+```json
+{
+  "commandcode": {
+    "multiplier": 0.1,
+    "window_5h_usd": 20,
+    "window_week_usd": 50,
+    "window_month_usd": 100
+  },
+  "ollama-cloud": {"multiplier": 0.3333333333333333, "window_month_usd": 60},
+  "opencode-go": {
+    "models": {
+      "muse-ember-1.1": {"window_month_usd": 60},
+      "deepseek-v4.1-flash": {"window_month_usd": 100},
+      "deepseek-v4.1-flash-fast": {"window_month_usd": 20}
+    }
+  },
+  "github-copilot-enterprise": {"models": {"*": {"window_month_usd": 39}}},
+  "openai-codex": {},
+  "synthetic": {}
+}
+```
+
+Model-scoped allowances are estimated from gateway-recorded tokens and list
+prices. They do not include cached-input pricing or a provider's current
+balance. GitHub's $39 is the documented per-seat allowance, applied as a
+route-level estimate because the config does not know the org's pooled seat
+count. It is not a safe org-level hard cap. Codex Business and Synthetic Go
+are explicit but unpaced because their published allowance units cannot be
+mapped to this estimator without inventing dollar limits.
+
+### Configured subscription plans
+
+`TUSKER_PROVIDER_PLANS` is a JSON object keyed by gateway provider. `multiplier`
+is the effective cost ratio against published list prices; `window_5h_usd` and
+`window_week_usd` are list-price usage caps consumed by the pacer. The pacer
+uses gateway usage and catalog pricing to estimate spend; it does not read
+vendor balance or quota meters. Configure only verified account terms, and
+leave unavailable or unknown values unset rather than substituting a guessed
+plan. In particular, the code's 5-hour / weekly windows are estimates from
+usage-ledger spend, not authoritative provider quota enforcement.
+
+Verified terms from the operator or provider documentation:
+
+- Command Code GOAT: $10 subscription buys up to $100 of included usage,
+  with $20 / 5h and $50 / week caps. Effective multiplier 0.10.
+- OpenCode Go: $10/month. Model-specific monthly allowances are configured
+  for Muse Ember 1.1 ($60), DeepSeek V4.1 Flash ($100), and DeepSeek V4.1
+  Flash Fast ($20). These are approximate route-level ceilings from the
+  shared account allowance, not live remaining quotas.
+- Ollama Cloud Pro: $20/month includes $60 usage credits. Effective multiplier
+  1/3; its published allowance is monthly, not a separate 5-hour or weekly
+  subscription cap.
+- OpenAI Codex: Standard Business seats are $25/month. OpenAI describes usage
+  as task-dependent and shared across ChatGPT/Codex; the explicit provider
+  entry has no guessed multiplier or dollar window.
+- GitHub Copilot Enterprise: 3,900 AI credits per licensed user/month
+  (1 credit = $0.01). The configured wildcard monthly allowance is $39 per
+  route, not the shared organization pool; this approximates a single seat
+  and can under/overstate shared pool availability.
+- Synthetic Go: $9/month with weekly-regenerating quota. No USD allowance is
+  published, so its explicit provider entry has no spend window; the gateway
+  cannot pace the quota in its native units.
+- Muse Code Everyday: $5/month, with shared five-hour and weekly allowances
+  expressed as usage, not a published token-dollar cap. Requests run through
+  the dedicated CLI worker, not the gateway provider plan scorer.
+- Other providers without verified subscription terms use list-price billing
+  (`multiplier: 1.0`) and no pacing windows. A provider may still have credits,
+  free-tier limits, or account budgets unknown to this configuration.
 ## Pool tiers
 
 The gateway has four pools, each with a different tier of models:

@@ -93,6 +93,28 @@ def test_plan_multiplier_and_windows_parse_from_config():
     assert plans["openai-codex"].multiplier == 1.0
 
 
+def test_model_scoped_allowances_parse_and_validate():
+    plans = load_provider_plans(
+        {
+            "provider_plans": {
+                "opencode-go": {
+                    "models": {
+                        "Muse-Ember-1.1": {"window_month_usd": 60},
+                        "deepseek-v4.1-flash": {"window_month_usd": 100},
+                    }
+                }
+            }
+        }
+    )
+    assert plans["opencode-go"].model_plans == {
+        "muse-ember-1.1": {"window_month_usd": 60.0},
+        "deepseek-v4.1-flash": {"window_month_usd": 100.0},
+    }
+    assert load_provider_plans(
+        {"provider_plans": {"bad": {"models": {"x": {"window_month_usd": -1}}}}}
+    ) == {}
+
+
 def test_invalid_plan_entries_are_skipped_not_fatal():
     plans = load_provider_plans(
         {
@@ -281,6 +303,35 @@ def test_pacing_ignores_spend_older_than_the_week_window():
     pacer = BudgetPacer(_FakeUsageDB(rows), cost_model, threshold=0.8)
     plan = ProviderPlan(provider="p", multiplier=1.0, window_week_usd=10.0)
     assert pacer.decay(plan) == 1.0
+
+
+def test_model_scoped_monthly_pacing_uses_only_that_route():
+    registry = _FakeRegistry(
+        {
+            "opencode-go": [
+                _FakeEntry("muse-ember-1.1", 0.07, 0.35),
+                _FakeEntry("deepseek-v4.1-flash", 0.15, 0.60),
+            ]
+        }
+    )
+    model = RouteCostModel(registry)
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    rows = [
+        ("opencode-go", "muse-ember-1.1", today, 600_000_000, 0),
+        ("opencode-go", "deepseek-v4.1-flash", today, 100_000_000, 0),
+    ]
+    pacer = BudgetPacer(_FakeUsageDB(rows), model)
+    plan = ProviderPlan(
+        provider="opencode-go",
+        model_plans={
+            "muse-ember-1.1": {"window_month_usd": 60.0},
+            "deepseek-v4.1-flash": {"window_month_usd": 100.0},
+        },
+    )
+    _, muse_factor = pacer.model_terms(plan, "muse-ember-1.1")
+    _, deepseek_factor = pacer.model_terms(plan, "deepseek-v4.1-flash")
+    assert muse_factor == 0.0
+    assert deepseek_factor == 1.0
 
 
 def test_pacing_without_windows_never_decays():
