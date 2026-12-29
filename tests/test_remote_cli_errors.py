@@ -128,6 +128,39 @@ async def test_worker_rate_limit_error_keeps_retry_window():
 
 
 @pytest.mark.asyncio
+async def test_worker_stream_error_frame_preserves_rate_limit():
+    async def handler(_request):
+        response = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
+        await response.prepare(_request)
+        await response.write(
+            b'data: {"error":{"message":"OpenCode free usage limit reached",'
+            b'"code":"rate_limit_exceeded","upstream_status":null,'
+            b'"body":"FreeUsageLimitError: free usage limit reached",'
+            b'"headers":{"Retry-After":"4243"}}}\n\n'
+        )
+        await response.write(b"data: [DONE]\n\n")
+        await response.write_eof()
+        return response
+
+    client = TestClient(TestServer(_app(handler)))
+    await client.start_server()
+    try:
+        adapter = RemoteCLIAdapter("opencode-cli", str(client.make_url("/")).rstrip("/"))
+        stream = await adapter.chat(
+            provider="opencode-cli", model="big-pickle",
+            messages=[{"role": "user", "content": "hi"}], stream=True,
+        )
+        with pytest.raises(RateLimitError) as caught:
+            async for _chunk in stream:
+                pass
+        assert caught.value.code == "rate_limit_exceeded"
+        assert caught.value.headers == {"Retry-After": "4243"}
+        assert "FreeUsageLimitError" in (caught.value.body or "")
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
 async def test_unparseable_worker_error_stays_generic():
     async def handler(_request):
         return web.Response(status=502, text="worker exploded")

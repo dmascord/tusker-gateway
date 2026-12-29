@@ -71,6 +71,32 @@ def _worker_error(status: int, body: str) -> Exception:
     return exc
 
 
+def _worker_stream_error(chunk: bytes) -> Exception | None:
+    """Recover a provider error written after the worker committed SSE 200."""
+    line = chunk.strip()
+    if not line.startswith(b"data:"):
+        return None
+    payload = line[5:].strip()
+    if payload == b"[DONE]":
+        return None
+    try:
+        value = json.loads(payload)
+    except (TypeError, ValueError):
+        return None
+    error = value.get("error") if isinstance(value, dict) else None
+    if not isinstance(error, dict):
+        return None
+    code = error.get("code")
+    status = error.get("upstream_status")
+    if isinstance(status, bool) or not isinstance(status, int):
+        status = {
+            "rate_limit_exceeded": 429,
+            "model_retired": 410,
+            "provider_auth_failed": 401,
+        }.get(code, 502)
+    return _worker_error(status, json.dumps({"error": error}, separators=(",", ":")))
+
+
 class RemoteCLIAdapter:
     """Adapter proxying CLI chat completions to a worker service."""
 
@@ -138,11 +164,17 @@ class RemoteCLIAdapter:
                 try:
                     async for line in resp.content:
                         if line:
+                            encoded = line if isinstance(line, bytes) else line.encode("utf-8", errors="replace")
+                            error = _worker_stream_error(encoded)
+                            if error is not None:
+                                raise error
                             # aiohttp yields bytes per line, and the gateway's
                             # stream loop / response capture operate on bytes.
                             # Decoding here made every CLI stream raise a
                             # TypeError once turn capture was enabled.
-                            yield line if isinstance(line, bytes) else line.encode("utf-8", errors="replace")
+                            yield encoded
+                except (ProviderError, RateLimitError):
+                    raise
                 except Exception as exc:  # noqa: BLE001
                     # Worker connection dropped mid-stream; surface as a
                     # ProviderError so the gateway can render a verdict.

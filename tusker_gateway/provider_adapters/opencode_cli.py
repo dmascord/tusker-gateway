@@ -221,6 +221,11 @@ _RATE_LIMIT_PATTERNS = (
     r"429\s+too\s+many\s+requests",
     r"too\s+many\s+requests",
     r"rate[_ -]?limit(?:ed|ing|s)?\b",
+    # OpenCode reports exhausted free allowance as provider.free-limit and
+    # FreeUsageLimitError; its envelope may not include the words "rate limit".
+    r"provider\.free-limit",
+    r"freeusagelimiterror",
+    r"free usage limit reached",
     r"try again in \d+ ?(seconds?|minutes?|hours?|days?)",
 )
 _RATE_LIMIT_RE = re.compile("|".join(_RATE_LIMIT_PATTERNS), re.IGNORECASE)
@@ -264,11 +269,15 @@ def _cli_failure_error(diagnostics: bytes) -> ProviderError:
             "OpenCode CLI rejected the model as deprecated or unavailable"
         )
     if _RATE_LIMIT_RE.search(text):
+        retry_after: dict[str, str] = {}
+        retry_ms = re.search(r"[\"']?retryAfterMs[\"']?\s*:\s*[\"']?(\d+)", text)
+        if retry_ms:
+            retry_after["Retry-After"] = str(max(1, (int(retry_ms.group(1)) + 999) // 1000))
         return RateLimitError(
             "OpenCode CLI rate limit exceeded; retry shortly.",
             code="rate_limit_exceeded",
             body=text,
-            headers={},
+            headers=retry_after,
         )
     return ProviderError("OpenCode CLI request failed", code="opencode_cli_failed")
 

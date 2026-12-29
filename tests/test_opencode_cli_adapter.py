@@ -65,6 +65,14 @@ class _FakeStreamingProcess(_FakeProcess):
         return b""
 
 
+def test_opencode_free_usage_limit_is_classified_as_429_with_retry_hint():
+    diagnostics = b'''{"type":"error","error":{"type":"provider.free-limit","message":"Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models.","status":429,"response":{"body":"{\\"type\\":\\"error\\",\\"error\\":{\\"type\\":\\"FreeUsageLimitError\\",\\"message\\":\\"Free usage limit reached\\"}}"},"retryAfterMs":4243000}}'''
+    exc = _cli_failure_error(diagnostics)
+    assert isinstance(exc, RateLimitError)
+    assert exc.code == "rate_limit_exceeded"
+    assert exc.headers == {"Retry-After": "4243"}
+    assert "FreeUsageLimitError" in (exc.body or "")
+
 def _tool(name: str = "report_value"):
     return {"type": "function", "function": {
         "name": name,
