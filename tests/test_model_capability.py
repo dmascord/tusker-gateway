@@ -232,6 +232,7 @@ async def test_probe_input_model_records_only_safe_result_shape():
     assert payload["model"] == "openrouter::vision/model"
     assert payload["messages"][0]["content"][0]["type"] == "text"
     assert "middle" in payload["messages"][0]["content"][0]["text"]
+    assert "Do not call any tools" in payload["messages"][0]["content"][0]["text"]
     assert payload["messages"][0]["content"][1]["type"] == "image_url"
 
 
@@ -311,6 +312,15 @@ def test_probe_payloads_cover_supported_input_shapes():
     assert _messages_for_modality("audio")[0]["content"][1]["type"] == "input_audio"
     assert _messages_for_modality("video")[0]["content"][1]["type"] == "video_url"
     assert MODEL_CAPABILITY_PROBE_VERSION == "model-capability-v3"
+
+
+def test_image_modality_prompt_only_discourages_tools_for_modality_probe():
+    """The composite probe still needs the model to call its client tool."""
+    default_prompt = _messages_for_modality("image")[0]["content"][0]["text"]
+    direct_prompt = _messages_for_modality("image", no_tools=True)[0]["content"][0]["text"]
+    assert "Do not call any tools" not in default_prompt
+    assert "Do not call any tools" in direct_prompt
+    assert "middle horizontal stripe" in direct_prompt
 
 def test_known_capabilities_include_image_tools():
     from tusker_gateway.model_capability import KNOWN_CAPABILITIES

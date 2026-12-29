@@ -142,6 +142,23 @@ def _image_modality_config(cli_model: str) -> dict[str, Any]:
     }
 
 
+def _no_builtin_tools_config() -> dict[str, Any]:
+    """Disable OpenCode's built-in agent tools for tool-less requests.
+
+    The default ``build`` agent exposes shell/read/edit/web tools against the
+    isolated request directory even when the caller declared no gateway tools.
+    Those local tools must not run for plain gateway requests or modality
+    probes: a model can otherwise spend the whole attempt budget on a shell
+    inspection loop (big-pickle did this while reading an attached probe PNG),
+    and the worker filesystem is outside the client's requested tool surface.
+    """
+    return {
+        "permissions": [
+            {"action": "*", "resource": "*", "effect": "deny"},
+        ],
+    }
+
+
 def _write_project_config(directory: Path, config: dict[str, Any]) -> None:
     """Write the request or warm-server MCP config where OpenCode reads it."""
     (directory / "opencode.json").write_text(
@@ -603,7 +620,9 @@ class OpenCodeCLIAdapter:
             config: dict[str, Any] = {}
             if has_images:
                 config.update(_image_modality_config(cli_model))
-            if tool_manifest:
+            if not tool_manifest:
+                config.update(_no_builtin_tools_config())
+            else:
                 manifest_file = temp_dir / "tools.json"
                 call_file = temp_dir / "tool-call.json"
                 manifest_file.write_text(json.dumps(tool_manifest), encoding="utf-8")
@@ -662,7 +681,9 @@ class OpenCodeCLIAdapter:
             config: dict[str, Any] = {}
             if has_images:
                 config.update(_image_modality_config(cli_model))
-            if tool_manifest:
+            if not tool_manifest:
+                config.update(_no_builtin_tools_config())
+            else:
                 manifest_file = temp_dir / "tools.json"
                 call_file = temp_dir / "tool-call.json"
                 manifest_file.write_text(json.dumps(tool_manifest), encoding="utf-8")
@@ -683,10 +704,11 @@ class OpenCodeCLIAdapter:
                         },
                     },
                 }
-                # Do not set OpenCode's `permission` config here. OpenCode Zen
-                # free-tier auth rejects CLI requests with custom permission
-                # rules (403), while MCP-only config works and its run command
-                # auto-rejects permission prompts in non-interactive mode.
+                # Do not set OpenCode's `permission` config in tool requests.
+                # OpenCode Zen free-tier auth rejected CLI requests with custom
+                # permission rules in earlier tests (403), while MCP-only config
+                # works and its run command auto-rejects permission prompts in
+                # non-interactive mode.
             if config:
                 _write_project_config(temp_dir, config)
                 # Project config is disabled in _child_env() for isolation, so

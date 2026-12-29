@@ -134,7 +134,9 @@ def _classify_http_failure(
     return "unavailable", "gateway_error"
 
 
-def _messages_for_modality(modality: str) -> list[dict[str, Any]]:
+def _messages_for_modality(
+    modality: str, *, no_tools: bool = False,
+) -> list[dict[str, Any]]:
     """Build the smallest OpenAI-compatible input for one modality."""
     if modality == "text":
         return [{"role": "user", "content": "Reply with the word acknowledged."}]
@@ -147,6 +149,15 @@ def _messages_for_modality(modality: str) -> list[dict[str, Any]]:
             "What color is the middle horizontal stripe of this image? "
             "Reply with one word."
         )
+        if no_tools:
+            # A CLI-hosted model may otherwise reach for its built-in shell or
+            # file tools to inspect the attached temp file, burning the whole
+            # gateway attempt-idle budget (big-pickle's 13-step loop hit the
+            # 45s timeout). The modality probe has no client tools; ask the
+            # model to answer straight from the attached image.
+            prompt += (
+                " Do not call any tools; answer directly from the attached image."
+            )
     else:
         prompt = "Describe the supplied media in one word."
     content: list[dict[str, Any]] = [
@@ -288,7 +299,7 @@ async def probe_input_model(
     url = f"{base_url.rstrip('/')}/v1/chat/completions"
     payload = {
         "model": f"{provider}::{model}",
-        "messages": _messages_for_modality(modality),
+        "messages": _messages_for_modality(modality, no_tools=True),
         "stream": False,
         "temperature": 0,
         "max_tokens": 16,

@@ -24,6 +24,7 @@ from tusker_gateway.provider_adapters.opencode_cli import (
     _cli_failure_error,
     _image_modality_config,
     _model_for_cli,
+    _no_builtin_tools_config,
 )
 
 
@@ -127,8 +128,30 @@ async def test_text_result_parses_opencode_json_event_stream(monkeypatch):
     assert env["OPENCODE_DISABLE_DEFAULT_PLUGINS"] == "true"
     assert env["OPENCODE_API_KEY"] == "test-zen-key"
     assert "OPENCODE_ZEN_API_KEY" not in env
-    assert "OPENCODE_CONFIG" not in env
+    assert env["OPENCODE_CONFIG"].endswith("opencode.json")
     assert spawn.await_args.kwargs["cwd"]
+
+
+@pytest.mark.asyncio
+async def test_text_only_request_disables_open_code_builtin_tools(monkeypatch):
+    monkeypatch.setenv("TUSKER_OPENCODE_CLI_ENABLED", "true")
+    stdout = json.dumps({"type": "text", "part": {"text": "hello"}}).encode()
+    captured: dict[str, Any] = {}
+
+    async def _spawn(*args, **kwargs):
+        captured["config"] = json.loads(
+            Path(kwargs["env"]["OPENCODE_CONFIG"]).read_text()
+        )
+        return _FakeProcess(stdout)
+
+    with patch("tusker_gateway.provider_adapters.opencode_cli.shutil.which", return_value="opencode"), \
+         patch("tusker_gateway.provider_adapters.opencode_cli.asyncio.create_subprocess_exec", new=_spawn):
+        await OpenCodeCLIAdapter().chat(
+            provider="opencode-cli", model="big-pickle",
+            messages=[{"role": "user", "content": "hi"}],
+        )
+
+    assert captured["config"] == _no_builtin_tools_config()
 
 
 @pytest.mark.asyncio
@@ -234,6 +257,7 @@ async def test_mcp_tool_invocation_becomes_openai_tool_call(monkeypatch):
     assert result["choices"][0]["finish_reason"] == "tool_calls"
     config = captured_config
     assert "permission" not in config
+    assert "permissions" not in config
     assert config["mcp"]["servers"]["gateway"]["type"] == "local"
     assert config["mcp"]["servers"]["gateway"]["enabled"] is True
 
@@ -332,6 +356,14 @@ def test_image_modality_config_overrides_opencode_registry():
     }
 
 
+def test_no_builtin_tools_config_denies_all_open_code_tools():
+    assert _no_builtin_tools_config() == {
+        "permissions": [
+            {"action": "*", "resource": "*", "effect": "deny"},
+        ],
+    }
+
+
 @pytest.mark.asyncio
 async def test_opencode_forwards_base64_image_as_file(monkeypatch):
     monkeypatch.setenv("TUSKER_OPENCODE_CLI_ENABLED", "true")
@@ -357,6 +389,7 @@ async def test_opencode_forwards_base64_image_as_file(monkeypatch):
     assert captured["config"]["provider"]["opencode"]["models"]["big-pickle"]["modalities"]["input"] == [
         "text", "image",
     ]
+    assert captured["config"]["permissions"] == _no_builtin_tools_config()["permissions"]
     assert captured["env"]["OPENCODE_CONFIG"].endswith("opencode.json")
     assert "OPENCODE_CONFIG_CONTENT" not in captured["env"]
 
@@ -387,6 +420,7 @@ async def test_opencode_stream_with_image_sets_modality_override(monkeypatch):
     assert config["provider"]["opencode"]["models"]["big-pickle"]["modalities"]["input"] == [
         "text", "image",
     ]
+    assert config["permissions"] == _no_builtin_tools_config()["permissions"]
     assert "--file" in captured["command"]
 
 
