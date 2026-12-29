@@ -22,6 +22,7 @@ from tusker_gateway.provider_adapters import provider_adapters
 from tusker_gateway.provider_adapters.opencode_cli import (
     OpenCodeCLIAdapter,
     _cli_failure_error,
+    _image_modality_config,
     _model_for_cli,
 )
 
@@ -126,6 +127,7 @@ async def test_text_result_parses_opencode_json_event_stream(monkeypatch):
     assert env["OPENCODE_DISABLE_DEFAULT_PLUGINS"] == "true"
     assert env["OPENCODE_API_KEY"] == "test-zen-key"
     assert "OPENCODE_ZEN_API_KEY" not in env
+    assert "OPENCODE_CONFIG" not in env
     assert spawn.await_args.kwargs["cwd"]
 
 
@@ -313,14 +315,33 @@ async def test_deprecated_model_exit_marks_route_retired(monkeypatch):
 
 
 
+def test_image_modality_config_overrides_opencode_registry():
+    assert _image_modality_config("opencode/big-pickle") == {
+        "provider": {
+            "opencode": {
+                "models": {
+                    "big-pickle": {
+                        "modalities": {
+                            "input": ["text", "image"],
+                            "output": ["text"],
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
 @pytest.mark.asyncio
 async def test_opencode_forwards_base64_image_as_file(monkeypatch):
     monkeypatch.setenv("TUSKER_OPENCODE_CLI_ENABLED", "true")
     stdout = json.dumps({"type": "text", "part": {"text": "seen"}}).encode()
-    captured: dict[str, bytes] = {}
+    captured: dict[str, Any] = {}
     async def _spawn(*args, **kwargs):
         image_path = args[args.index("--file") + 1]
         captured["image"] = Path(image_path).read_bytes()
+        captured["env"] = kwargs["env"]
+        captured["config"] = json.loads(Path(kwargs["env"]["OPENCODE_CONFIG"]).read_text())
         return _FakeProcess(stdout)
     with patch("tusker_gateway.provider_adapters.opencode_cli.shutil.which", return_value="opencode"), \
          patch("tusker_gateway.provider_adapters.opencode_cli.asyncio.create_subprocess_exec", new=_spawn):
@@ -333,6 +354,40 @@ async def test_opencode_forwards_base64_image_as_file(monkeypatch):
         )
     assert result["choices"][0]["message"]["content"] == "seen"
     assert captured["image"] == b"hi"
+    assert captured["config"]["provider"]["opencode"]["models"]["big-pickle"]["modalities"]["input"] == [
+        "text", "image",
+    ]
+    assert captured["env"]["OPENCODE_CONFIG"].endswith("opencode.json")
+    assert "OPENCODE_CONFIG_CONTENT" not in captured["env"]
+
+
+@pytest.mark.asyncio
+async def test_opencode_stream_with_image_sets_modality_override(monkeypatch):
+    from tusker_gateway.provider_adapters import cli_streaming
+
+    monkeypatch.setenv("TUSKER_OPENCODE_CLI_ENABLED", "true")
+    marker = object()
+    captured: dict[str, Any] = {}
+
+    def stream(command, **kwargs):
+        captured.update(command=command, **kwargs)
+        return marker
+
+    monkeypatch.setattr(cli_streaming, "stream_cli_jsonl", stream)
+    with patch("tusker_gateway.provider_adapters.opencode_cli.shutil.which", return_value="opencode"):
+        result = await OpenCodeCLIAdapter().chat(
+            provider="opencode-cli", model="big-pickle",
+            messages=[{"role": "user", "content": [
+                {"type": "text", "text": "describe"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,aGk="}},
+            ]}], stream=True,
+        )
+    assert result is marker
+    config = json.loads(Path(captured["env"]["OPENCODE_CONFIG"]).read_text())
+    assert config["provider"]["opencode"]["models"]["big-pickle"]["modalities"]["input"] == [
+        "text", "image",
+    ]
+    assert "--file" in captured["command"]
 
 
 class _FakeStdin:

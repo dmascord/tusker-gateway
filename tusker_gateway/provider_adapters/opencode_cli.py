@@ -117,6 +117,31 @@ def _warm_bridge_config(broker_dir: Path) -> dict[str, Any]:
     }}}}
 
 
+def _image_modality_config(cli_model: str) -> dict[str, Any]:
+    """Override stale OpenCode registry image metadata for a model.
+
+    OpenCode v2.4.2 declares some vision-capable Zen models (notably
+    ``opencode/big-pickle``) as text-only, so the CLI drops attached images
+    unless the request config explicitly widens the model's input modalities.
+    The modality qualification probe still verifies actual image support.
+    """
+    _, model_id = cli_model.split("/", 1)
+    return {
+        "provider": {
+            "opencode": {
+                "models": {
+                    model_id: {
+                        "modalities": {
+                            "input": ["text", "image"],
+                            "output": ["text"],
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
 def _write_project_config(directory: Path, config: dict[str, Any]) -> None:
     """Write the request or warm-server MCP config where OpenCode reads it."""
     (directory / "opencode.json").write_text(
@@ -576,6 +601,8 @@ class OpenCodeCLIAdapter:
             )
             call_file: Path | None = None
             config: dict[str, Any] = {}
+            if has_images:
+                config.update(_image_modality_config(cli_model))
             if tool_manifest:
                 manifest_file = temp_dir / "tools.json"
                 call_file = temp_dir / "tool-call.json"
@@ -594,11 +621,12 @@ class OpenCodeCLIAdapter:
                         },
                     },
                 }
+            if config:
                 _write_project_config(temp_dir, config)
                 # Project config is disabled in _child_env() for isolation, so
                 # OpenCode would never read the file we just wrote. Load it
-                # explicitly so the request-scoped gateway MCP bridge is
-                # available to the model.
+                # explicitly so the request-scoped MCP bridge and image
+                # modality override are available to the model.
                 env["OPENCODE_CONFIG"] = str(temp_dir / "opencode.json")
                 env.pop("OPENCODE_CONFIG_CONTENT", None)
 
@@ -632,6 +660,8 @@ class OpenCodeCLIAdapter:
             )
             call_file: Path | None = None
             config: dict[str, Any] = {}
+            if has_images:
+                config.update(_image_modality_config(cli_model))
             if tool_manifest:
                 manifest_file = temp_dir / "tools.json"
                 call_file = temp_dir / "tool-call.json"
@@ -657,11 +687,12 @@ class OpenCodeCLIAdapter:
                 # free-tier auth rejects CLI requests with custom permission
                 # rules (403), while MCP-only config works and its run command
                 # auto-rejects permission prompts in non-interactive mode.
+            if config:
                 _write_project_config(temp_dir, config)
                 # Project config is disabled in _child_env() for isolation, so
                 # OpenCode would never read the file we just wrote. Load it
-                # explicitly so the request-scoped gateway MCP bridge is
-                # available to the model.
+                # explicitly so the request-scoped MCP bridge and image
+                # modality override are available to the model.
                 env["OPENCODE_CONFIG"] = str(temp_dir / "opencode.json")
                 env.pop("OPENCODE_CONFIG_CONTENT", None)
             # The model must not inherit the gateway's working tree as its
