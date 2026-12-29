@@ -1,20 +1,5 @@
-"""Tests for value-weighted route scoring: plan economics, pacing, privacy.
-
-The value router scores candidates on "intel per dollar under the provider's
-subscription plan" instead of quality alone. These tests pin the contracts
-that keep that safe:
-
-* a plan multiplier discounts the blended cost, never the quality score;
-* an unpriced route can never win on unsubstantiated value;
-* a subscription window decays the value term and withholds the route once
-  the window is exhausted — the quality score is untouched;
-* a provider that trains on request data is hard-masked from ZDR pools;
-* shadow mode records what value routing *would* have picked without
-  changing the selection.
-"""
+"""Tests for published-cost value routing and privacy eligibility."""
 from __future__ import annotations
-
-import time
 
 import pytest
 
@@ -23,19 +8,15 @@ from tusker_gateway.pools import PoolManager
 from tusker_gateway.provider_usage import ProviderUsageDB
 from tusker_gateway.quality import QualityDB
 from tusker_gateway.value import (
-    BudgetPacer,
     IntelPrior,
-    ProviderPlan,
     RouteCostModel,
     UsageMix,
-    load_provider_plans,
     record_shadow_comparison,
     reset_shadow_state_for_tests,
     score_candidates,
     shadow_comparison_snapshot,
     value_routing_mode,
 )
-from tusker_gateway.provider_quota import minimax_remaining_fraction
 
 
 class _FakeEntry:
@@ -58,92 +39,6 @@ class _FakeRegistry:
         return self._entries.get(provider)
 
 
-class _FakeUsageDB:
-    """Usage ledger stub returning pre-seeded daily rows."""
-
-    def __init__(self, rows: list[tuple[str, str, str, int, int]]):
-        self._rows = rows
-
-    def window_spend_rows(self) -> list[tuple[str, str, str, int, int]]:
-        return list(self._rows)
-
-
-# ---------------------------------------------------------------------------
-# Plan configuration
-# ---------------------------------------------------------------------------
-
-
-def test_plan_multiplier_and_windows_parse_from_config():
-    plans = load_provider_plans(
-        {
-            "provider_plans": {
-                "CommandCode": {
-                    "multiplier": 0.143,
-                    "window_5h_usd": 14.0,
-                    "window_week_usd": 35.0,
-                },
-                "openai_codex": {"multiplier": 1.0},
-            }
-        }
-    )
-    assert set(plans) == {"commandcode", "openai-codex"}
-    plan = plans["commandcode"]
-    assert plan.multiplier == pytest.approx(0.143)
-    assert plan.window_5h_usd == 14.0
-    assert plan.window_week_usd == 35.0
-    assert plans["openai-codex"].multiplier == 1.0
-
-
-def test_model_scoped_allowances_parse_and_validate():
-    plans = load_provider_plans(
-        {
-            "provider_plans": {
-                "opencode-go": {
-                    "models": {
-                        "Muse-Ember-1.1": {"window_month_usd": 60},
-                        "deepseek-v4.1-flash": {"window_month_usd": 100},
-                    }
-                }
-            }
-        }
-    )
-    assert plans["opencode-go"].model_plans == {
-        "muse-ember-1.1": {"window_month_usd": 60.0},
-        "deepseek-v4.1-flash": {"window_month_usd": 100.0},
-    }
-    assert load_provider_plans(
-        {"provider_plans": {"bad": {"models": {"x": {"window_month_usd": -1}}}}}
-    ) == {}
-
-
-def test_invalid_plan_entries_are_skipped_not_fatal():
-    plans = load_provider_plans(
-        {
-            "provider_plans": {
-                "good": {"multiplier": 0.5},
-                "bad_multiplier": {"multiplier": 4.0},
-                "bad_shape": "nope",
-            }
-        }
-    )
-    assert set(plans) == {"good"}
-
-
-def test_provider_plans_must_be_an_object():
-    assert load_provider_plans({"provider_plans": ["a", "b"]}) == {}
-
-
-def test_minimax_quota_snapshot_uses_tighter_live_window():
-    assert minimax_remaining_fraction({
-        "base_resp": {"status_code": 0},
-        "model_remains": [{
-            "current_interval_used_percent": "1%",
-            "current_weekly_used_percent": "20%",
-        }],
-    }) == pytest.approx(0.8)
-    assert minimax_remaining_fraction({"base_resp": {"status_code": 1}}) is None
-
-
 # ---------------------------------------------------------------------------
 # Intel prior
 # ---------------------------------------------------------------------------
@@ -163,46 +58,21 @@ def test_intel_prior_maps_rank_onto_band():
 # ---------------------------------------------------------------------------
 
 
-def test_blended_cost_applies_plan_multiplier():
+def test_blended_cost_uses_published_price_without_plan_discount():
     registry = _FakeRegistry(
         {"p": [_FakeEntry("m", 10.0, 30.0)]}
     )
     model = RouteCostModel(registry)
     cost = model.blended_cost(
-        "p", "m", multiplier=0.1, input_fraction=1.0
+        "p", "m", input_fraction=1.0
     )
-    assert cost == pytest.approx(1.0)
-
-
-def test_live_subscription_quota_improves_provider_value_without_model_plan():
-    registry = _FakeRegistry({
-        "minimax": [_FakeEntry("MiniMax-M3.1-Flash", 1.0, 2.0)],
-        "payg": [_FakeEntry("m", 1.0, 2.0)],
-    })
-    model = RouteCostModel(registry)
-    base = score_candidates(
-        pool_name="code",
-        candidates=[("minimax", "MiniMax-M3.1-Flash"), ("payg", "m")],
-        quality_scores={("minimax", "MiniMax-M3.1-Flash"): 80, ("payg", "m"): 80},
-        latency_ms={}, plans={}, intel=IntelPrior(), ranks_by_slug={},
-        cost_model=model, input_fraction=0.75, pacer=None,
-    )
-    quota = score_candidates(
-        pool_name="code",
-        candidates=[("minimax", "MiniMax-M3.1-Flash"), ("payg", "m")],
-        quality_scores={("minimax", "MiniMax-M3.1-Flash"): 80, ("payg", "m"): 80},
-        latency_ms={}, plans={}, intel=IntelPrior(), ranks_by_slug={},
-        cost_model=model, input_fraction=0.75, pacer=None,
-        quota_remaining={"minimax": 0.99},
-    )
-    assert quota[0].final > base[0].final
-    assert quota[1].final < base[1].final
+    assert cost == pytest.approx(10.0)
 
 
 def test_unknown_pricing_uses_demotion_fallback_cost():
     model = RouteCostModel(_FakeRegistry({"p": []}))
     cost = model.blended_cost(
-        "p", "m", multiplier=1.0, input_fraction=0.75
+        "p", "m", input_fraction=0.75
     )
     assert cost == pytest.approx(1.0)
 
@@ -218,12 +88,10 @@ def _score(**kwargs):
         "candidates": [("a", "m1"), ("b", "m2")],
         "quality_scores": {("a", "m1"): 90.0, ("b", "m2"): 70.0},
         "latency_ms": {},
-        "plans": {},
         "intel": IntelPrior(),
         "ranks_by_slug": {},
         "cost_model": RouteCostModel(_FakeRegistry({})),
         "input_fraction": 0.75,
-        "pacer": None,
     }
     defaults.update(kwargs)
     return score_candidates(**defaults)
@@ -245,24 +113,7 @@ def test_cheaper_route_wins_when_quality_is_equal():
     assert (best.provider, best.model) == ("cheap", "m1")
 
 
-def test_plan_discount_makes_a_expensive_route_competitive():
-    registry = _FakeRegistry(
-        {
-            "sub": [_FakeEntry("m1", 10.0, 30.0)],
-            "payg": [_FakeEntry("m2", 10.0, 30.0)],
-        }
-    )
-    scores = _score(
-        candidates=[("sub", "m1"), ("payg", "m2")],
-        quality_scores={("sub", "m1"): 80.0, ("payg", "m2"): 80.0},
-        plans={"sub": ProviderPlan(provider="sub", multiplier=0.1)},
-        cost_model=RouteCostModel(registry),
-    )
-    best = max(scores, key=lambda s: s.final)
-    assert best.provider == "sub"
-
-
-def test_quality_dominates_value_so_a_flaky_cheap_route_does_not_win():
+def test_value_can_outweigh_a_large_quality_gap_when_cost_differs_sharply():
     registry = _FakeRegistry(
         {
             "cheap": [_FakeEntry("m1", 0.01, 0.02)],
@@ -275,7 +126,7 @@ def test_quality_dominates_value_so_a_flaky_cheap_route_does_not_win():
         cost_model=RouteCostModel(registry),
     )
     best = max(scores, key=lambda s: s.final)
-    assert best.provider == "dear"
+    assert best.provider == "cheap"
 
 
 def test_unpriced_route_never_outranks_a_priced_one():
@@ -289,112 +140,6 @@ def test_unpriced_route_never_outranks_a_priced_one():
     )
     best = max(scores, key=lambda s: s.final)
     assert best.provider == "priced"
-
-
-# ---------------------------------------------------------------------------
-# Budget pacing
-# ---------------------------------------------------------------------------
-
-
-def test_pacing_leaves_value_untouched_below_the_threshold():
-    registry = _FakeRegistry({"p": [_FakeEntry("m", 10.0, 10.0)]})
-    cost_model = RouteCostModel(registry)
-    today = time.strftime("%Y-%m-%d", time.gmtime())
-    # 7 USD of list-price spend against a 10 USD window: 70% < 80%.
-    rows = [("p", "m", today, 525_000, 175_000)]  # 7 USD at $10/M
-    pacer = BudgetPacer(_FakeUsageDB(rows), cost_model, threshold=0.8)
-    plan = ProviderPlan(provider="p", multiplier=1.0, window_5h_usd=10.0)
-    assert pacer.decay(plan) == 1.0
-    assert pacer.windowed_out(plan) is False
-
-
-def test_pacing_decays_value_above_the_threshold():
-    registry = _FakeRegistry({"p": [_FakeEntry("m", 10.0, 10.0)]})
-    cost_model = RouteCostModel(registry)
-    today = time.strftime("%Y-%m-%d", time.gmtime())
-    # 9 USD against a 10 USD window: 90% > 80% → decay, but not exhausted.
-    rows = [("p", "m", today, 675_000, 225_000)]  # 9 USD at $10/M
-    pacer = BudgetPacer(_FakeUsageDB(rows), cost_model, threshold=0.8)
-    plan = ProviderPlan(provider="p", multiplier=1.0, window_5h_usd=10.0)
-    decay = pacer.decay(plan)
-    assert 0.0 < decay < 1.0
-    assert pacer.windowed_out(plan) is False
-
-
-def test_pacing_withholds_the_route_once_the_window_is_exhausted():
-    registry = _FakeRegistry({"p": [_FakeEntry("m", 10.0, 10.0)]})
-    cost_model = RouteCostModel(registry)
-    today = time.strftime("%Y-%m-%d", time.gmtime())
-    rows = [("p", "m", today, 1_000_000, 500_000)]
-    pacer = BudgetPacer(_FakeUsageDB(rows), cost_model, threshold=0.8)
-    plan = ProviderPlan(provider="p", multiplier=1.0, window_5h_usd=10.0)
-    assert pacer.decay(plan) == 0.0
-    assert pacer.windowed_out(plan) is True
-
-
-def test_pacing_ignores_spend_older_than_the_week_window():
-    registry = _FakeRegistry({"p": [_FakeEntry("m", 10.0, 10.0)]})
-    cost_model = RouteCostModel(registry)
-    old_day = time.strftime("%Y-%m-%d", time.gmtime(time.time() - 30 * 86400))
-    rows = [("p", "m", old_day, 10_000_000, 5_000_000)]
-    pacer = BudgetPacer(_FakeUsageDB(rows), cost_model, threshold=0.8)
-    plan = ProviderPlan(provider="p", multiplier=1.0, window_week_usd=10.0)
-    assert pacer.decay(plan) == 1.0
-
-
-def test_model_scoped_monthly_pacing_uses_only_that_route():
-    registry = _FakeRegistry(
-        {
-            "opencode-go": [
-                _FakeEntry("muse-ember-1.1", 0.07, 0.35),
-                _FakeEntry("deepseek-v4.1-flash", 0.15, 0.60),
-            ]
-        }
-    )
-    model = RouteCostModel(registry)
-    today = time.strftime("%Y-%m-%d", time.gmtime())
-    rows = [
-        ("opencode-go", "muse-ember-1.1", today, 600_000_000, 0),
-        ("opencode-go", "deepseek-v4.1-flash", today, 100_000_000, 0),
-    ]
-    pacer = BudgetPacer(_FakeUsageDB(rows), model)
-    plan = ProviderPlan(
-        provider="opencode-go",
-        model_plans={
-            "muse-ember-1.1": {"window_month_usd": 60.0},
-            "deepseek-v4.1-flash": {"window_month_usd": 100.0},
-        },
-    )
-    _, muse_factor = pacer.model_terms(plan, "muse-ember-1.1")
-    _, deepseek_factor = pacer.model_terms(plan, "deepseek-v4.1-flash")
-    assert muse_factor == 0.0
-    assert deepseek_factor == 1.0
-
-
-def test_pacing_without_windows_never_decays():
-    pacer = BudgetPacer(None, RouteCostModel(None))
-    plan = ProviderPlan(provider="p", multiplier=1.0)
-    assert pacer.decay(plan) == 1.0
-    assert pacer.windowed_out(plan) is False
-
-
-def test_exhausted_window_decays_the_score_not_the_quality():
-    registry = _FakeRegistry({"p": [_FakeEntry("m", 10.0, 10.0)]})
-    cost_model = RouteCostModel(registry)
-    today = time.strftime("%Y-%m-%d", time.gmtime())
-    rows = [("p", "m", today, 1_000_000, 500_000)]
-    pacer = BudgetPacer(_FakeUsageDB(rows), cost_model, threshold=0.8)
-    plan = ProviderPlan(provider="p", multiplier=1.0, window_5h_usd=10.0)
-    scores = _score(
-        candidates=[("p", "m"), ("q", "m2")],
-        quality_scores={("p", "m"): 90.0, ("q", "m2"): 60.0},
-        plans={"p": plan},
-        cost_model=cost_model,
-        pacer=pacer,
-    )
-    spent = next(s for s in scores if s.provider == "p")
-    assert spent.pacing_factor == 0.0
-    assert spent.quality == 90.0
 
 
 # ---------------------------------------------------------------------------
@@ -461,7 +206,7 @@ def test_shadow_comparison_records_the_divergence():
 # ---------------------------------------------------------------------------
 
 
-def _manager(tmp_path, *, plans: dict | None = None, zdr: bool = False) -> PoolManager:
+def _manager(tmp_path, *, policies: dict | None = None, zdr: bool = False) -> PoolManager:
     config = {
         "quality_db_path": str(tmp_path / "quality.db"),
         "providers": {
@@ -485,7 +230,7 @@ def _manager(tmp_path, *, plans: dict | None = None, zdr: bool = False) -> PoolM
                 zdr=zdr,
             ),
         },
-        "provider_plans": plans or {},
+        "provider_policies": policies or {},
     }
     return PoolManager(config)
 
@@ -493,7 +238,7 @@ def _manager(tmp_path, *, plans: dict | None = None, zdr: bool = False) -> PoolM
 def test_trains_on_data_provider_is_masked_from_zdr_pools(tmp_path):
     manager = _manager(
         tmp_path,
-        plans={"alpha": {"trains_on_data": True}},
+        policies={"alpha": {"trains_on_data": True}},
         zdr=True,
     )
     picked = manager.select("privacy")
@@ -504,7 +249,7 @@ def test_trains_on_data_provider_is_masked_from_zdr_pools(tmp_path):
 def test_trains_on_data_provider_stays_available_in_non_private_pools(tmp_path):
     manager = _manager(
         tmp_path,
-        plans={"alpha": {"trains_on_data": True}},
+        policies={"alpha": {"trains_on_data": True}},
         zdr=False,
     )
     selected = {
@@ -523,7 +268,7 @@ def test_privacy_context_limit_ignores_larger_non_zdr_routes(tmp_path, monkeypat
     )
     manager = _manager(
         tmp_path,
-        plans={"alpha": {"trains_on_data": True}},
+        policies={"alpha": {"trains_on_data": True}},
         zdr=True,
     )
     context_failure: dict[str, int] = {}
@@ -544,7 +289,7 @@ def test_shadow_mode_leaves_selection_unchanged(tmp_path, monkeypatch):
     monkeypatch.setenv("TUSKER_VALUE_ROUTING", "shadow")
     manager = _manager(
         tmp_path,
-        plans={"alpha": {"multiplier": 0.01}, "beta": {"multiplier": 1.0}},
+        policies={"alpha": {"trains_on_data": False}, "beta": {"trains_on_data": False}},
     )
     quality = QualityDB(str(tmp_path / "quality.db"))
     quality.record("alpha", "m1", True, 100.0)
@@ -556,14 +301,19 @@ def test_shadow_mode_leaves_selection_unchanged(tmp_path, monkeypatch):
     assert picked[0] in {"alpha", "beta"}
 
 
-def test_actual_mode_prefers_the_cheaper_plan_when_quality_is_equal(
+def test_actual_mode_prefers_the_cheaper_catalog_route_when_quality_is_equal(
     tmp_path, monkeypatch
 ):
     monkeypatch.setenv("TUSKER_VALUE_ROUTING", "actual")
     manager = _manager(
         tmp_path,
-        plans={"alpha": {"multiplier": 0.01}, "beta": {"multiplier": 1.0}},
+        policies={"alpha": {"trains_on_data": False}, "beta": {"trains_on_data": False}},
     )
+    manager.catalog_registry = _FakeRegistry({
+        "alpha": [_FakeEntry("m1", 0.1, 0.2)],
+        "beta": [_FakeEntry("m2", 10.0, 30.0)],
+    })
+    manager._value_cost_model.bind_registry(manager.catalog_registry)
     quality = QualityDB(str(tmp_path / "quality.db"))
     quality.record("alpha", "m1", True, 100.0)
     quality.record("beta", "m2", True, 100.0)
@@ -577,7 +327,7 @@ def test_off_mode_skips_value_scoring(tmp_path, monkeypatch):
     monkeypatch.setenv("TUSKER_VALUE_ROUTING", "off")
     manager = _manager(
         tmp_path,
-        plans={"alpha": {"multiplier": 0.01}},
+        policies={"alpha": {"trains_on_data": False}},
     )
     assert manager.select("code") is not None
 

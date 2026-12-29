@@ -33,12 +33,11 @@ from tusker_gateway.heavyweight import is_heavyweight
 from tusker_gateway.model_rankings import normalize_slug
 from tusker_gateway.safety import is_runtime_blacklisted
 from tusker_gateway.value import (
-    BudgetPacer,
     IntelPrior,
-    ProviderPlan,
+    ProviderPolicy,
     RouteCostModel,
     UsageMix,
-    load_provider_plans,
+    load_provider_policies,
     score_candidates,
     value_routing_mode,
 )
@@ -378,16 +377,11 @@ class PoolManager:
     )
     _llm_stats: Any | None = None
     _cooldowns: CooldownTracker | None = None
-    # Value-routing state: subscription economics, the catalog cost model,
-    # the observed token mix, and the budget pacer that decays a plan's
-    # value term as its subscription window fills.
-    _value_plans: dict[str, ProviderPlan] = field(default_factory=dict)
+    # Cost and capability ranking plus separate provider privacy policy.
+    _value_policies: dict[str, ProviderPolicy] = field(default_factory=dict)
     _value_intel: IntelPrior = field(default_factory=IntelPrior)
     _value_cost_model: RouteCostModel = field(default_factory=RouteCostModel)
     _value_usage_mix: UsageMix = field(default_factory=lambda: UsageMix(None))
-    _value_pacer: BudgetPacer | None = None
-    # provider -> (remaining quota fraction, monotonic refresh time)
-    _provider_quota: dict[str, tuple[float, float]] = field(default_factory=dict)
     # Optional catalog registry — when set, PoolManager.extend_pools_with_catalog()
     # merges catalog-known models into the allowlist. See catalog.py.
     catalog_registry: object | None = None
@@ -566,10 +560,9 @@ class PoolManager:
         llm_stats_path = self.config.get("llm_stats_db_path")
         if llm_stats_path:
             self._llm_stats = ModelRankingsDB(llm_stats_path)
-        # Value routing (shadow by default): plan economics from config,
-        # list prices from the catalog registry, spend pacing from the
-        # provider usage ledger.
-        self._value_plans = load_provider_plans(self.config)
+        # Value routing uses catalog list prices; provider privacy policies
+        # remain a separate hard eligibility check.
+        self._value_policies = load_provider_policies(self.config)
         self._value_cost_model = RouteCostModel(
             getattr(self, "catalog_registry", None)
         )
@@ -583,11 +576,6 @@ class PoolManager:
                 default_provider_usage_db_path(self.config["quality_db_path"])
             )
             self._value_usage_mix = UsageMix(self._value_usage_db)
-            self._value_pacer = BudgetPacer(
-                self._value_usage_db,
-                self._value_cost_model,
-                threshold=float(self.config.get("budget_pacing_threshold", 0.8)),
-            )
         except Exception as exc:
             logger.warning("value routing: usage ledger unavailable (%s)", exc)
         self._cooldowns = global_tracker()
@@ -1828,12 +1816,12 @@ class PoolManager:
                         if pool_config and pool_config.zdr and not s.zdr_ok:
                             self._drop_stickiness(key)
                             break
-                        _sticky_plan = self._value_plans.get(s.provider)
+                        _sticky_policy = self._value_policies.get(s.provider)
                         if (
                             pool_config
                             and pool_config.zdr
-                            and _sticky_plan is not None
-                            and _sticky_plan.trains_on_data
+                            and _sticky_policy is not None
+                            and _sticky_policy.trains_on_data
                         ):
                             self._drop_stickiness(key)
                             break
@@ -2025,8 +2013,8 @@ class PoolManager:
             # from ZDR pools even when its registry entry sets zdr_ok — the
             # score can never soften this (see tusker_gateway/value.py).
             if pool_config and pool_config.zdr:
-                _plan = self._value_plans.get(s.provider)
-                if _plan is not None and _plan.trains_on_data:
+                _policy = self._value_policies.get(s.provider)
+                if _policy is not None and _policy.trains_on_data:
                     _exclude(s, "zdr_policy", "trains_on_data")
                     if len(filtered_zdr_models) < 12:
                         filtered_zdr_models.append(
@@ -2409,7 +2397,6 @@ class PoolManager:
                 candidates=[(c.provider, c.model) for c in candidates],
                 quality_scores=quality_by_pair,
                 latency_ms=measured_latencies,
-                plans=self._value_plans,
                 intel=self._value_intel,
                 ranks_by_slug={
                     slug: row[1]
@@ -2417,12 +2404,6 @@ class PoolManager:
                 },
                 cost_model=self._value_cost_model,
                 input_fraction=self._value_usage_mix.input_fraction(pool_name),
-                pacer=self._value_pacer,
-                quota_remaining={
-                    provider: remaining
-                    for provider, (remaining, refreshed_at) in self._provider_quota.items()
-                    if time.monotonic() - refreshed_at <= 600.0
-                },
             )
             value_ranked = sorted(
                 value_scores, key=lambda s: s.final, reverse=True

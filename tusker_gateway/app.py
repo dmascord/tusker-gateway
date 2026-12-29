@@ -600,22 +600,6 @@ def create_app() -> web.Application:
             )
             startup_log.info("llm stats refresh task started")
 
-        # Poll subscription quota out of band. Stale or unavailable snapshots
-        # have no routing effect; upstream cooldowns still gate known failures.
-        pool_manager = app.get("pool_manager")
-        if pool_manager is not None and config.get("provider_api_keys", {}).get("minimax"):
-            from tusker_gateway.provider_quota import minimax_quota_refresh_loop
-
-            app["provider_quota_task"] = asyncio.create_task(
-                minimax_quota_refresh_loop(
-                    app["http_session"], stop_event, pool_manager,
-                    lambda: app["config"],
-                    interval_secs=float(os.environ.get("TUSKER_PROVIDER_QUOTA_REFRESH_SECS", "300")),
-                ),
-                name="provider-quota-refresh",
-            )
-            startup_log.info("provider quota refresh task started provider=minimax interval=300s")
-
         # Start config store live-reload poller when DB-backed config is enabled.
         config_runtime = app.get("config_runtime")
         if config_runtime is not None and config_runtime.enabled():
@@ -646,7 +630,6 @@ def create_app() -> web.Application:
             "qualification_task",
             "media_qualification_task",
             "llm_stats_task",
-            "provider_quota_task",
             "retention_task",
         ):
             task = app.get(task_name)
