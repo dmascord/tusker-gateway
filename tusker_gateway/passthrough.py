@@ -4125,12 +4125,30 @@ class PassthroughClient:
                 item = evt.get("item") or {}
                 if item.get("type") == "function_call":
                     ensure_function_call(item)
-            elif etype == "response.completed":
+                elif item.get("type") == "message" and not content_parts:
+                    # Some backends deliver the completed message only on the
+                    # output item, not as output_text deltas.
+                    for content in item.get("content") or []:
+                        if not isinstance(content, dict):
+                            continue
+                        if content.get("type") in {"output_text", "text"}:
+                            text = content.get("text")
+                            if isinstance(text, str):
+                                content_parts.append(text)
+            elif etype == "response.content_part.done":
+                part = evt.get("part") or {}
+                if not content_parts and part.get("type") in {"output_text", "text"}:
+                    text = part.get("text")
+                    if isinstance(text, str):
+                        content_parts.append(text)
+            elif etype in {"response.completed", "response.incomplete"}:
                 response = evt.get("response") or {}
                 usage_obj = response.get("usage")
                 # Some Responses deployments include the final output items
-                # only on response.completed. Use them as a final metadata /
-                # argument fallback.
+                # only on the terminal response event. Use them as a final
+                # metadata / argument fallback. `response.incomplete` can
+                # still carry usable output (or tool calls) before the model
+                # hit a limit.
                 for item in response.get("output") or []:
                     if not isinstance(item, dict):
                         continue

@@ -410,7 +410,13 @@ def test_context_overflow_error_uses_omp_recovery_trigger():
     assert "128000 tokens" in payload["error"]["message"]
 
 
-def test_output_budget_exhaustion_is_not_quarantined(monkeypatch):
+def test_reasoning_only_and_output_budget_exhaustion_are_not_quarantined(monkeypatch):
+    """Reasoning-only / budget exhaustion should fail over but not quarantine.
+
+    Reasoning models may spend a turn thinking without producing a tool call;
+    quarantining the route penalizes them for reasoning. Failover is handled
+    by the caller raising the UnusableToolResponseError.
+    """
     from tusker_gateway import endpoints
 
     calls = []
@@ -426,7 +432,7 @@ def test_output_budget_exhaustion_is_not_quarantined(monkeypatch):
 
     empty = UnusableToolResponseError(reason="reasoning_only_or_empty")
     endpoints._quarantine_tool_response_failure({}, "mlx-mac", "ornith-1.5:35b", empty)
-    assert calls
+    assert calls == []
 
 
 def test_output_budget_message_does_not_claim_quarantine():

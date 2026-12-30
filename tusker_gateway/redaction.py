@@ -26,6 +26,7 @@ cannot be replayed as another.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -198,6 +199,7 @@ class Tokenizer:
 
     key: bytes
     rules: RedactionRuleSet
+    _seen_broken_aliases: set[str] = field(default_factory=set, init=False, repr=False)
 
     def _seal(self, value: str, token_type: str) -> str:
         from cryptography.hazmat.primitives.ciphers.aead import AESSIV
@@ -249,9 +251,17 @@ class Tokenizer:
                 return prefix + "z" + core
         return self._seal(value, kind)
 
-    def _log_broken_email_alias(self, reason: str) -> None:
+    def _log_broken_email_alias(self, reason: str, value: str = "") -> None:
+        fingerprint = hashlib.sha256(
+            value.encode("utf-8", "surrogatepass")
+        ).hexdigest()[:12]
+        if fingerprint in self._seen_broken_aliases:
+            return
+        self._seen_broken_aliases.add(fingerprint)
         logging.getLogger(__name__).warning(
-            "redaction_broken_alias type=email reason=%s", reason
+            "redaction_broken_alias type=email reason=%s fingerprint=%s",
+            reason,
+            fingerprint,
         )
 
     def _open_email_alias(self, value: str) -> tuple[str | None, str | None]:
@@ -287,7 +297,7 @@ class Tokenizer:
             if value is not None:
                 return emit(value)
             if reason is not None:
-                self._log_broken_email_alias(reason)
+                self._log_broken_email_alias(reason, match.group(0))
             return match.group(0)
 
         def key_restore(match: re.Match[str]) -> str:
@@ -304,7 +314,7 @@ class Tokenizer:
         """Classify an alias-shaped email as valid, malformed, or ordinary."""
         plaintext, reason = self._open_email_alias(value)
         if reason is not None:
-            self._log_broken_email_alias(reason)
+            self._log_broken_email_alias(reason, value)
             return "malformed"
         return "valid" if plaintext is not None else "ordinary"
 

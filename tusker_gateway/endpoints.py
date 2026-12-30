@@ -4854,11 +4854,17 @@ def _quarantine_tool_response_failure(
         ),
     ):
         return
-    if getattr(exc, "reason", None) == "output_budget_exhausted":
+    reason = getattr(exc, "reason", None)
+    # Reasoning-only / output-budget exhaustion means the model thought but did
+    # not produce an actionable tool response. Failover is still triggered by
+    # the exception; quarantining the route would penalize reasoning models for
+    # thinking before acting (and the budget case is a request property).
+    if reason in {"output_budget_exhausted", "reasoning_only_or_empty"}:
         logger.warning(
-            "tool response not quarantined provider=%s model=%s reason=output_budget_exhausted",
+            "tool response not quarantined provider=%s model=%s reason=%s",
             provider,
             model,
+            reason,
         )
         return
     seconds = _tool_response_failure_cooldown_secs()
