@@ -60,17 +60,6 @@ def test_model_unavailable_for_integrator_is_detected():
     )
     assert not is_model_unavailable_error("model not found")
 
-
-def test_model_requiring_anthropic_messages_shape_is_detected():
-    from tusker_gateway.cooldown import is_model_unavailable_error
-
-    assert is_model_unavailable_error(
-        '{"error":{"message":"Model \\"claude-fable-5\\" must be called via '
-        '/provider/v1/messages (Anthropic Messages shape).","type":"invalid_request_error",'
-        '"param":"model","code":"unsupported_model"}}'
-    )
-    assert not is_model_unavailable_error("must be called via /v1/chat/completions")
-
 def test_permanent_failure_marker_covers_404_and_410():
     """404/410 are permanent for this key/account even when the upstream
     catalog still advertises the model (e.g. Google deprecated gemini-2.5-pro

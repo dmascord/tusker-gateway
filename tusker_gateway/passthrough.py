@@ -2379,6 +2379,121 @@ class CodexTokenRotator:
         return bool(refresh and refresh in self._initial_refresh_tokens)
 
 
+def _is_messages_endpoint_shape_error(body: str | None) -> bool:
+    """True when an upstream requires Anthropic /messages shape for this model."""
+    if not body:
+        return False
+    lowered = body.lower()
+    return "must be called via" in lowered and "/messages" in lowered
+
+
+def _is_commandcode_messages_model(provider: str, model: str) -> bool:
+    """CommandCode Claude-family models require the Anthropic messages API."""
+    if provider.lower() != "commandcode":
+        return False
+    name = (model or "").lower().split("/")[-1]
+    return name.startswith("claude-") or "fable" in name
+
+
+def _openai_chat_to_anthropic_body(body: dict[str, Any]) -> dict[str, Any]:
+    """Convert an OpenAI chat-completions body to an Anthropic messages body."""
+    from tusker_gateway.tool_formats import openai_messages_to_anthropic, openai_to_anthropic_tools
+
+    messages = body.get("messages") or []
+    system_parts: list[str] = []
+    non_system: list[dict[str, Any]] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        if role in ("system", "developer"):
+            content = message.get("content")
+            if isinstance(content, str) and content:
+                system_parts.append(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict) and part.get("type") == "text":
+                        text = part.get("text")
+                        if isinstance(text, str) and text:
+                            system_parts.append(text)
+            continue
+        non_system.append(message)
+
+    out: dict[str, Any] = {
+        "model": body.get("model"),
+        "messages": openai_messages_to_anthropic(non_system),
+        "max_tokens": body.get("max_tokens") or body.get("max_completion_tokens") or 4096,
+    }
+    if system_parts:
+        out["system"] = "\n\n".join(system_parts)
+    for key in ("temperature", "top_p", "top_k", "stop", "metadata"):
+        if body.get(key) is not None:
+            out[key] = body[key]
+    if body.get("stream"):
+        out["stream"] = True
+    tools = body.get("tools")
+    if tools:
+        out["tools"] = openai_to_anthropic_tools(tools)
+        tool_choice = body.get("tool_choice")
+        if tool_choice == "auto":
+            out["tool_choice"] = {"type": "auto"}
+        elif tool_choice in ("required", "any"):
+            out["tool_choice"] = {"type": "any"}
+        elif tool_choice == "none":
+            out.pop("tools", None)
+        elif isinstance(tool_choice, dict):
+            fn = (tool_choice.get("function") or {}).get("name")
+            if fn:
+                out["tool_choice"] = {"type": "tool", "name": fn}
+    return out
+
+
+def _anthropic_response_to_openai_chat(result: dict[str, Any], model: str) -> dict[str, Any]:
+    """Convert an Anthropic messages response to an OpenAI chat completion."""
+    content_blocks = result.get("content") or []
+    text_parts: list[str] = []
+    tool_calls: list[dict[str, Any]] = []
+    for block in content_blocks:
+        if not isinstance(block, dict):
+            continue
+        btype = block.get("type")
+        if btype == "text":
+            text_parts.append(block.get("text") or "")
+        elif btype == "tool_use":
+            tool_calls.append(
+                {
+                    "id": str(block.get("id") or f"call_{int(time.time()*1000)}"),
+                    "type": "function",
+                    "function": {
+                        "name": str(block.get("name") or ""),
+                        "arguments": json.dumps(block.get("input") or {}, ensure_ascii=False),
+                    },
+                }
+            )
+    message: dict[str, Any] = {"role": "assistant", "content": "".join(text_parts) or None}
+    if tool_calls:
+        message["tool_calls"] = tool_calls
+        if message["content"] is None:
+            message["content"] = None
+    stop = result.get("stop_reason")
+    finish = "tool_calls" if tool_calls else ("length" if stop == "max_tokens" else "stop")
+    usage = result.get("usage") or {}
+    prompt = int(usage.get("input_tokens", 0) or 0)
+    completion = int(usage.get("output_tokens", 0) or 0)
+    return {
+        "id": result.get("id") or f"chatcmpl-{int(time.time() * 1000)}",
+        "object": "chat.completion",
+        "created": int(time.time()),
+        "model": model,
+        "choices": [{"index": 0, "message": message, "finish_reason": finish}],
+        "usage": {
+            "prompt_tokens": prompt,
+            "completion_tokens": completion,
+            "total_tokens": prompt + completion,
+        },
+    }
+
+
 def _chat_content_to_responses(content: Any) -> str | list[dict[str, Any]]:
     """Convert OpenAI chat content into Responses API input content."""
     if isinstance(content, str):
@@ -3159,6 +3274,22 @@ class PassthroughClient:
                 request_id=request_id,
             )
 
+        if _is_commandcode_messages_model(provider, model):
+            return await self._chat_commandcode_anthropic_messages(
+                provider=provider,
+                model=model,
+                messages=messages,
+                stream=stream,
+                api_key=api_key,
+                tools=tools,
+                tool_choice=tool_choice,
+                extra_headers=extra_headers,
+                extra_body=extra_body,
+                endpoint=endpoint,
+                request_id=request_id,
+                pool=pool,
+            )
+
         base_url = endpoint["base_url"]
         path = endpoint["chat_path"]
         url = f"{base_url}{path}"
@@ -3489,6 +3620,110 @@ class PassthroughClient:
                 break
 
         return prefetched, upstream_iterator
+
+    async def _chat_commandcode_anthropic_messages(
+        self,
+        *,
+        provider: str,
+        model: str,
+        messages: list[dict[str, Any]],
+        stream: bool,
+        api_key: str | None,
+        tools: list[dict[str, Any]] | None,
+        tool_choice: Any,
+        extra_headers: dict[str, str] | None,
+        extra_body: dict[str, Any] | None,
+        endpoint: dict[str, Any],
+        request_id: str | None,
+        pool: str | None,
+    ):
+        """Route CommandCode Claude models through the Anthropic messages API."""
+        base_url = endpoint["base_url"]
+        url = f"{base_url}/messages"
+        provider_config = (self._config.get("providers") or {}).get(provider)
+        aliases = (
+            provider_config.get("model_aliases", {})
+            if isinstance(provider_config, dict)
+            else getattr(provider_config, "model_aliases", {})
+        )
+        upstream_model = aliases.get(model, model)
+        body: dict[str, Any] = {
+            "model": upstream_model,
+            "messages": list(messages or []),
+            "stream": False,  # use non-stream and synthesize if needed
+        }
+        if tools:
+            body["tools"] = tools
+        if tool_choice is not None:
+            body["tool_choice"] = tool_choice
+        if extra_body:
+            body.update(extra_body)
+        body = _openai_chat_to_anthropic_body(body)
+
+        headers = {"Content-Type": "application/json", "anthropic-version": "2023-06-01"}
+        key = api_key or (self._config.get("provider_api_keys") or {}).get(provider)
+        if key:
+            headers["Authorization"] = f"Bearer {key}"
+        if extra_headers:
+            headers.update(extra_headers)
+
+        remember_upstream_request(
+            request_id=request_id,
+            provider=provider,
+            model=model,
+            pool=pool,
+            stream=stream,
+            source="chat_completions",
+            payload=json.dumps(body).encode("utf-8"),
+        )
+
+        timeout = aiohttp.ClientTimeout(total=_non_stream_total_secs(provider, model))
+        async with self._http.request("POST", url, headers=headers, json=body, timeout=timeout) as resp:
+            await self._check_response(
+                resp,
+                provider=provider,
+                model=model,
+                request_id=request_id,
+                pool=pool,
+                request_payload=json.dumps(body).encode("utf-8"),
+            )
+            result = _anthropic_response_to_openai_chat(await resp.json(), model)
+
+        from tusker_gateway.tool_formats import normalize_response_tool_calls
+
+        result = normalize_response_tool_calls(
+            result,
+            source=f"{provider}/{model}",
+            allowed_tool_names=tool_names(tools),
+        )
+
+        if not stream:
+            return result
+
+        async def _synthetic():
+            choice = (result.get("choices") or [{}])[0]
+            message = choice.get("message") or {}
+            content = message.get("content")
+            tool_calls = message.get("tool_calls")
+            base = {
+                "id": result.get("id"),
+                "object": "chat.completion.chunk",
+                "created": result.get("created"),
+                "model": result.get("model"),
+            }
+            yield f"data: {json.dumps({**base, 'choices':[{'index':0,'delta':{'role':'assistant'},'finish_reason':None}]}, ensure_ascii=False)}\n\n".encode()
+            if isinstance(content, str) and content:
+                yield f"data: {json.dumps({**base, 'choices':[{'index':0,'delta':{'content':content},'finish_reason':None}]}, ensure_ascii=False)}\n\n".encode()
+            if isinstance(tool_calls, list):
+                for i, tc in enumerate(tool_calls):
+                    fn = (tc.get("function") or {})
+                    delta_tc = {"index": i, "id": tc.get("id"), "type": "function", "function": {"name": fn.get("name", ""), "arguments": fn.get("arguments", "")}}
+                    yield f"data: {json.dumps({**base, 'choices':[{'index':0,'delta':{'tool_calls':[delta_tc]},'finish_reason':None}]}, ensure_ascii=False)}\n\n".encode()
+            finish = choice.get("finish_reason") or "stop"
+            yield f"data: {json.dumps({**base, 'choices':[{'index':0,'delta':{},'finish_reason':finish}]}, ensure_ascii=False)}\n\n".encode()
+            yield b"data: [DONE]\n\n"
+
+        return _synthetic()
 
     async def _build_request(
         self,
