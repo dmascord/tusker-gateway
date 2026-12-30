@@ -60,8 +60,11 @@ TOKEN_TYPE_CC = "card"
 TOKEN_TYPE_KEY = "key"
 TOKEN_TYPE_TEXT = "text"
 _EMAIL_ALIAS_RE = re.compile(
-    r"(?<![A-Za-z0-9._%+-])u@((?:[a-z2-7]{1,255}\.)+)redact\.invalid"
-    r"(?![A-Za-z0-9.-])",
+    r"(?<![A-Za-z0-9._%+-])u@((?:[a-z2-7]{1,255}\.)+?)redact\.invalid",
+    # A model may append another domain label after an otherwise intact alias
+    # (for example ``u@<payload>.redact.invalid.62a.redact.invalid``). Keep
+    # this matcher usable as a prefix recognizer so the authenticated alias
+    # can still be recovered from that wrapped shape.
     re.IGNORECASE,
 )
 # Reserve the alias namespace even when an upstream model has reformatted,
@@ -260,7 +263,11 @@ class Tokenizer:
         """
         if not _EMAIL_ALIAS_SHAPE_RE.fullmatch(value):
             return None, None
-        match = _EMAIL_ALIAS_RE.fullmatch(value)
+        # Authenticate the alias at the start of a reserved-domain value.
+        # Extra labels after its canonical suffix are model-added wrapping;
+        # the reserved namespace shape matcher above ensures we only do this
+        # inside an alias-shaped email.
+        match = _EMAIL_ALIAS_RE.match(value)
         if match is None:
             return None, "invalid_shape"
         try:

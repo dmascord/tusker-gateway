@@ -139,6 +139,18 @@ def test_valid_alias_is_not_resealed() -> None:
     assert t.restore_text(alias) == EMAIL
 
 
+def test_wrapped_alias_with_extra_reserved_domain_suffix_restores() -> None:
+    t = tokenizer()
+    alias = t.tokenize_text(EMAIL)
+    wrapped = alias + ".62a.redact.invalid"
+
+    # The authenticated alias is intact before the model-added suffix. Recover
+    # the original value and discard the corrupt wrapper instead of showing an
+    # unusable placeholder to the client.
+    assert t.restore_text(wrapped) == EMAIL
+    assert t.tokenize_text(wrapped) == wrapped
+
+
 def test_dot_merged_alias_restores() -> None:
     # A multi-label alias (ciphertext > 63 base32 chars) whose interior dots
     # the model dropped still restores: email_restore strips dots before
