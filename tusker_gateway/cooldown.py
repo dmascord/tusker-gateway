@@ -212,6 +212,11 @@ def is_permanently_failed(provider: str, model: str) -> bool:
 _MODEL_UNAVAILABLE_PATTERNS = (
     "requested model is not available for integrator",
     "model is not available for your",
+    # CommandCode (and similar providers) expose Anthropic-only models that
+    # cannot be served via the chat-completions path. The model is not
+    # unavailable in general, but it is permanently unusable on this endpoint
+    # shape; mark it so probes don't loop.
+    "must be called via /provider/v1/messages",
 )
 
 
