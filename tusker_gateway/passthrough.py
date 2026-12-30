@@ -3638,6 +3638,8 @@ class PassthroughClient:
         pool: str | None,
     ):
         """Route CommandCode Claude models through the Anthropic messages API."""
+        from tusker_gateway.stream_diagnostics import remember_upstream_request
+
         base_url = endpoint["base_url"]
         url = f"{base_url}/messages"
         provider_config = (self._config.get("providers") or {}).get(provider)
