@@ -6526,6 +6526,17 @@ async def _call_with_pool_fallback(
             # budget before healthy providers further down are reached.
             attempts -= 1
             excluded.add(selected)
+            # For providers with provider-wide limits, a 429 means sibling
+            # models are likely to fail the same way. Exclude them for this
+            # request so failover doesn't thrash (seen as 21+ 429s across
+            # ollama-cloud/alibaba siblings in one request).
+            from tusker_gateway.cooldown import MODEL_SCOPED_COOLDOWN_PROVIDERS
+            if provider.lower().replace("_", "-") not in MODEL_SCOPED_COOLDOWN_PROVIDERS:
+                pm = request.app.get("pool_manager") if request is not None else None
+                if pm is not None:
+                    for spec in pm.models.get(active_pool or pool_name or "", []):
+                        if spec.provider == provider:
+                            excluded.add((spec.provider, spec.model))
             if request is not None:
                 set_access_log_context(
                     request,
