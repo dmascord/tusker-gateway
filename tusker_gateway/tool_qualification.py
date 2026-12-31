@@ -702,94 +702,116 @@ async def probe_model(
     }
     if provider == "opencode-go":
         headers["X-Opencode-Session"] = f"probe-{uuid.uuid4().hex[:8]}"
-    try:
-        async with session.post(url, json=payload, headers=headers) as response:
-            status_code = response.status
-            if status_code != 200:
-                body = (await response.read()).decode("utf-8", "replace")[:4096]
-                level, status, failure_class = _classify_http_failure(
-                    status_code,
-                    body,
-                    response.headers,
-                )
-                return {
-                    "provider": provider,
-                    "model": model,
-                    "level": level,
-                    "status": status,
-                    "http_status": status_code,
-                    "tool_call_count": 0,
-                    "structured_stream": False,
-                    "arguments_valid": False,
-                    "arguments_match": False,
-                    "finish_reason": None,
-                    "unexpected_text": False,
-                    "latency_ms": round((time.monotonic() - started) * 1000, 1),
-                    "failure_class": failure_class,
-                }
-            async for raw_line in response.content:
-                reason = _parse_sse_line(
-                    raw_line.decode("utf-8", "replace").strip(),
-                    calls,
-                    text_parts,
-                    stream_errors,
-                )
-                if reason is not None:
-                    finish_reason = reason
-    except asyncio.TimeoutError:
-        return {
-            "provider": provider,
-            "model": model,
-            "level": ToolCapabilityLevel.UNAVAILABLE,
-            "status": "unavailable",
-            "http_status": None,
-            "tool_call_count": 0,
-            "structured_stream": False,
-            "arguments_valid": False,
-            "arguments_match": False,
-            "finish_reason": None,
-            "unexpected_text": False,
-            "latency_ms": round((time.monotonic() - started) * 1000, 1),
-            "failure_class": "timeout",
-        }
-    except (aiohttp.ClientError, OSError) as exc:
-        logger.debug("qualification transport failure for %s/%s: %s", provider, model, exc)
-        return {
-            "provider": provider,
-            "model": model,
-            "level": ToolCapabilityLevel.UNAVAILABLE,
-            "status": "unavailable",
-            "http_status": None,
-            "tool_call_count": 0,
-            "structured_stream": False,
-            "arguments_valid": False,
-            "arguments_match": False,
-            "finish_reason": None,
-            "unexpected_text": False,
-            "latency_ms": round((time.monotonic() - started) * 1000, 1),
-            "failure_class": type(exc).__name__,
-        }
+    for tool_choice_mode in ("required", "auto"):
+        payload["tool_choice"] = tool_choice_mode
+        calls = {}
+        text_parts = []
+        finish_reason = None
+        stream_errors = []
+        try:
+            async with session.post(url, json=payload, headers=headers) as response:
+                status_code = response.status
+                if status_code != 200:
+                    body = (await response.read()).decode("utf-8", "replace")[:4096]
+                    # Some providers reject tool_choice=required but support tool
+                    # calling with auto; retry once with auto before classifying.
+                    if tool_choice_mode == "required" and status_code == 400:
+                        logger.debug(
+                            "tool probe required rejected for %s/%s; retrying with auto",
+                            provider,
+                            model,
+                        )
+                        continue
+                    level, status, failure_class = _classify_http_failure(
+                        status_code,
+                        body,
+                        response.headers,
+                    )
+                    return {
+                        "provider": provider,
+                        "model": model,
+                        "level": level,
+                        "status": status,
+                        "http_status": status_code,
+                        "tool_call_count": 0,
+                        "structured_stream": False,
+                        "arguments_valid": False,
+                        "arguments_match": False,
+                        "finish_reason": None,
+                        "unexpected_text": False,
+                        "latency_ms": round((time.monotonic() - started) * 1000, 1),
+                        "failure_class": failure_class,
+                    }
+                async for raw_line in response.content:
+                    reason = _parse_sse_line(
+                        raw_line.decode("utf-8", "replace").strip(),
+                        calls,
+                        text_parts,
+                        stream_errors,
+                    )
+                    if reason is not None:
+                        finish_reason = reason
+        except asyncio.TimeoutError:
+            return {
+                "provider": provider,
+                "model": model,
+                "level": ToolCapabilityLevel.UNAVAILABLE,
+                "status": "unavailable",
+                "http_status": None,
+                "tool_call_count": 0,
+                "structured_stream": False,
+                "arguments_valid": False,
+                "arguments_match": False,
+                "finish_reason": None,
+                "unexpected_text": False,
+                "latency_ms": round((time.monotonic() - started) * 1000, 1),
+                "failure_class": "timeout",
+            }
+        except (aiohttp.ClientError, OSError) as exc:
+            logger.debug("qualification transport failure for %s/%s: %s", provider, model, exc)
+            return {
+                "provider": provider,
+                "model": model,
+                "level": ToolCapabilityLevel.UNAVAILABLE,
+                "status": "unavailable",
+                "http_status": None,
+                "tool_call_count": 0,
+                "structured_stream": False,
+                "arguments_valid": False,
+                "arguments_match": False,
+                "finish_reason": None,
+                "unexpected_text": False,
+                "latency_ms": round((time.monotonic() - started) * 1000, 1),
+                "failure_class": type(exc).__name__,
+            }
 
-    # An inline gateway error frame (disabled route, open circuit, mid-stream
-    # provider failure) with no tool call is an availability condition, not a
-    # capability verdict. Recording it as a permanent ``no_tool_call`` failure
-    # would exclude the model from the tool pool even after the route recovers.
-    if not calls and stream_errors:
-        return _stream_error_result(
+        # An inline gateway error frame (disabled route, open circuit, mid-stream
+        # provider failure) with no tool call is an availability condition, not a
+        # capability verdict. Recording it as a permanent ``no_tool_call`` failure
+        # would exclude the model from the tool pool even after the route recovers.
+        if not calls and stream_errors:
+            return _stream_error_result(
+                provider=provider,
+                model=model,
+                codes=stream_errors,
+                latency_ms=(time.monotonic() - started) * 1000,
+            )
+
+        return _result_from_stream(
             provider=provider,
             model=model,
-            codes=stream_errors,
+            status_code=200,
             latency_ms=(time.monotonic() - started) * 1000,
+            calls=calls,
+            text_parts=text_parts,
+            finish_reason=finish_reason,
         )
 
-    return _result_from_stream(
+    return _stream_error_result(
         provider=provider,
         model=model,
-        status_code=200,
+        codes=["required_tool_choice_rejected"],
         latency_ms=(time.monotonic() - started) * 1000,
-        calls=calls,
-        text_parts=text_parts,
-        finish_reason=finish_reason,
     )
 
 
