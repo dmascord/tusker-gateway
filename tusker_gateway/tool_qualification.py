@@ -593,7 +593,7 @@ async def probe_image_tool_model(
         "X-Tusker-Tool-Qualification": COMPOSITE_CAPABILITY_PROBE_VERSION,
     }
     try:
-        timeout = aiohttp.ClientTimeout(total=timeout_secs, sock_read=timeout_secs)
+        timeout = aiohttp.ClientTimeout(total=None, sock_read=timeout_secs)
         async with session.post(url, json=payload, headers=headers, timeout=timeout) as response:
             result["http_status"] = response.status
             if response.status != 200:
@@ -962,7 +962,7 @@ async def run_image_tool_qualification(
         config.get("model_capability_db_path") or default_model_capability_db_path(quality_path)
     )
     semaphore = asyncio.Semaphore(max(1, max_concurrency))
-    timeout = aiohttp.ClientTimeout(total=timeout_secs, sock_read=timeout_secs)
+    timeout = aiohttp.ClientTimeout(total=None, sock_read=timeout_secs)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         if model_pairs is None:
             manager = PoolManager(config)
@@ -1137,7 +1137,7 @@ async def run_qualification(
         cooldown_store = PersistentCooldownStore(
             Path(quality_path).parent / "cooldowns.db"
         )
-    timeout = aiohttp.ClientTimeout(total=timeout_secs, sock_read=timeout_secs)
+    timeout = aiohttp.ClientTimeout(total=None, sock_read=timeout_secs)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         registry = _catalog_registry(
             config, http_client=session, credential_rotators=credential_rotators
