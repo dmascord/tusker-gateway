@@ -751,6 +751,15 @@ async def probe_model(
                     )
                     if reason is not None:
                         finish_reason = reason
+                    # Degeneration guard: some models loop text forever without
+                    # emitting a tool call or terminal finish reason.
+                    if not calls and len(text_parts) > 8:
+                        joined = "".join(text_parts)
+                        if len(joined) > 512:
+                            tail = joined[-128:]
+                            if joined.count(tail) >= 4:
+                                stream_errors.append("stream_loop")
+                                break
         except asyncio.TimeoutError:
             return {
                 "provider": provider,
