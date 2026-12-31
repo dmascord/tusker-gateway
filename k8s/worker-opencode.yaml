@@ -6,9 +6,9 @@ metadata:
   labels:
     app: tusker-opencode-worker
   annotations:
-    tusker.net.au/commit: 0cb31de616199c4620e55cedf5171a82977f0e06
-    tusker.net.au/image-tag: swarm-alpine-0cb31de616199c4620e55cedf5171a82977f0e06
-    tusker.net.au/image-digest: sha256:082eb9b4b2962a688eb68992844f70622bf3ca2feb38cd68cd06089f6ab0fadf
+    tusker.net.au/commit: 5a6851e1ad9deacb3ac2c2bcf08e7a7a5010eeeb
+    tusker.net.au/image-tag: swarm-alpine-5a6851e1ad9deacb3ac2c2bcf08e7a7a5010eeeb
+    tusker.net.au/image-digest: sha256:abdeeed1b5252c07ddedecb5e9fac31f42df29d90731bc6a1a7891edf946dc48
 spec:
   replicas: 1
   selector:
@@ -26,7 +26,7 @@ spec:
         fsGroupChangePolicy: OnRootMismatch
       containers:
       - name: tusker-opencode-worker
-        image: registry.tusker.net.au:5000/tusker-gateway@sha256:082eb9b4b2962a688eb68992844f70622bf3ca2feb38cd68cd06089f6ab0fadf
+        image: registry.tusker.net.au:5000/tusker-gateway@sha256:abdeeed1b5252c07ddedecb5e9fac31f42df29d90731bc6a1a7891edf946dc48
         imagePullPolicy: Always
         command: ["tini", "--", "python", "-m", "tusker_gateway.worker"]
         envFrom:
