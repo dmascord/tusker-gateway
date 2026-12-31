@@ -302,7 +302,9 @@ async def probe_input_model(
         "messages": _messages_for_modality(modality, no_tools=True),
         "stream": False,
         "temperature": 0,
-        "max_tokens": 16,
+        # Reasoning models (gpt-5.6, inkling, etc.) can spend 16 tokens on
+        # thinking and return no visible answer, causing false image_evidence_mismatch.
+        "max_tokens": 256,
     }
     headers = {
         "Authorization": f"Bearer {api_key}",
