@@ -790,21 +790,29 @@ async def probe_model(
         # capability verdict. Recording it as a permanent ``no_tool_call`` failure
         # would exclude the model from the tool pool even after the route recovers.
         if not calls and stream_errors:
-            return _stream_error_result(
+            result = _stream_error_result(
                 provider=provider,
                 model=model,
                 codes=stream_errors,
                 latency_ms=(time.monotonic() - started) * 1000,
             )
-
-        return _result_from_stream(
-            provider=provider,
-            model=model,
-            status_code=200,
-            latency_ms=(time.monotonic() - started) * 1000,
-            calls=calls,
-            text_parts=text_parts,
-            finish_reason=finish_reason,
+        else:
+            result = _result_from_stream(
+                provider=provider,
+                model=model,
+                status_code=200,
+                latency_ms=(time.monotonic() - started) * 1000,
+                calls=calls,
+                text_parts=text_parts,
+                finish_reason=finish_reason,
+            )
+        if result["status"] == "passed" or tool_choice_mode == "auto":
+            return result
+        logger.debug(
+            "tool probe required did not pass for %s/%s (%s); retrying with auto",
+            provider,
+            model,
+            result.get("failure_class"),
         )
 
     return _stream_error_result(
