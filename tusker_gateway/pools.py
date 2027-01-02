@@ -33,17 +33,18 @@ from tusker_gateway.heavyweight import is_heavyweight
 from tusker_gateway.model_rankings import normalize_slug
 from tusker_gateway.safety import is_runtime_blacklisted
 from tusker_gateway.value import (
-    BudgetPacer,
     IntelPrior,
-    ProviderPlan,
+    ProviderPolicy,
     RouteCostModel,
     UsageMix,
-    load_provider_plans,
+    load_provider_policies,
     score_candidates,
     value_routing_mode,
 )
 from tusker_gateway.model_capability import (
     INPUT_MODALITY_CAPABILITIES,
+    MODEL_CAPABILITY_PROBE_VERSION,
+    OUTPUT_MODALITY_CAPABILITIES,
     PRIVACY_ZDR_CAPABILITY,
     PRIVACY_ZDR_PROBE_VERSION,
     STRUCTURED_OUTPUT_CAPABILITY,
@@ -194,8 +195,26 @@ def is_general_chat_model(provider: str, model: str) -> bool:
     # mention images. Keep this provider-specific to avoid filtering valid
     # OpenRouter/chat slugs such as a test or vision model named ``tool-image``.
     if normalized_provider == "google" and re.search(
-        r"(?:^|[/._:-])image(?:$|[/._:-])", normalized_model,
+        r"(?:^|[/._:-])(?:image|lyria)(?:$|[/._:-])", normalized_model,
     ):
+        return False
+    # Image-generation model families (e.g. gpt-image-*, dall-e-*) are not
+    # chat backends. Keep the match narrow to avoid filtering vision-capable
+    # chat models whose slugs merely contain "image" as a capability hint.
+    if re.search(
+        r"(?:^|[/._:-])(?:gpt-image(?:[-_.].*)?|dall[-_.]?e(?:[-_.].*)?|chatgpt-image(?:[-_.].*)?)$",
+        normalized_model,
+    ):
+        return False
+    # Provider/model-scoped exclusions for ambiguous non-chat omni endpoints.
+    # Keep this narrow: "omni" appears in legitimate chat model names
+    # (e.g. Nemotron *-omni-*, Qwen Omni), so only block confirmed
+    # provider-specific non-general-chat IDs.
+    if (normalized_provider, normalized_model) in {
+        ("workers-ai", "@cf/cloudflare/clef-omni"),
+    }:
+        return False
+    if normalized_provider == "google" and "gemini-omni" in normalized_model:
         return False
     return _SPECIAL_PURPOSE_MODEL_RE.search(normalized_model) is None
 
@@ -376,14 +395,11 @@ class PoolManager:
     )
     _llm_stats: Any | None = None
     _cooldowns: CooldownTracker | None = None
-    # Value-routing state: subscription economics, the catalog cost model,
-    # the observed token mix, and the budget pacer that decays a plan's
-    # value term as its subscription window fills.
-    _value_plans: dict[str, ProviderPlan] = field(default_factory=dict)
+    # Cost and capability ranking plus separate provider privacy policy.
+    _value_policies: dict[str, ProviderPolicy] = field(default_factory=dict)
     _value_intel: IntelPrior = field(default_factory=IntelPrior)
     _value_cost_model: RouteCostModel = field(default_factory=RouteCostModel)
     _value_usage_mix: UsageMix = field(default_factory=lambda: UsageMix(None))
-    _value_pacer: BudgetPacer | None = None
     # Optional catalog registry — when set, PoolManager.extend_pools_with_catalog()
     # merges catalog-known models into the allowlist. See catalog.py.
     catalog_registry: object | None = None
@@ -562,10 +578,9 @@ class PoolManager:
         llm_stats_path = self.config.get("llm_stats_db_path")
         if llm_stats_path:
             self._llm_stats = ModelRankingsDB(llm_stats_path)
-        # Value routing (shadow by default): plan economics from config,
-        # list prices from the catalog registry, spend pacing from the
-        # provider usage ledger.
-        self._value_plans = load_provider_plans(self.config)
+        # Value routing uses catalog list prices; provider privacy policies
+        # remain a separate hard eligibility check.
+        self._value_policies = load_provider_policies(self.config)
         self._value_cost_model = RouteCostModel(
             getattr(self, "catalog_registry", None)
         )
@@ -579,11 +594,6 @@ class PoolManager:
                 default_provider_usage_db_path(self.config["quality_db_path"])
             )
             self._value_usage_mix = UsageMix(self._value_usage_db)
-            self._value_pacer = BudgetPacer(
-                self._value_usage_db,
-                self._value_cost_model,
-                threshold=float(self.config.get("budget_pacing_threshold", 0.8)),
-            )
         except Exception as exc:
             logger.warning("value routing: usage ledger unavailable (%s)", exc)
         self._cooldowns = global_tracker()
@@ -1074,6 +1084,7 @@ class PoolManager:
                     for record in records
                     if record.capability.startswith("input_")
                     and record.capability in INPUT_MODALITY_CAPABILITIES
+                    and record.probe_version == MODEL_CAPABILITY_PROBE_VERSION
                     and record.status in {"advertised", "discovered", "passed"}
                 }
                 if evidenced_modalities:
@@ -1187,6 +1198,15 @@ class PoolManager:
                     else None
                 )
             )
+            if (
+                record is not None
+                and record.probe_version != MODEL_CAPABILITY_PROBE_VERSION
+            ):
+                # Evidence from an older probe contract is not authoritative.
+                # In particular, v2 accepted any HTTP 200 response -- including
+                # a text-only model's "I can't view images" refusal -- as a
+                # passed image probe.
+                record = None
             # An explicit pool/catalog declaration is a hard negative. A
             # stale or overly broad successful probe must not turn a known
             # text-only route (notably xiaomi/mimo-v2.5-pro) into a vision
@@ -1299,8 +1319,16 @@ class PoolManager:
             prefix: str,
         ) -> frozenset[str] | None:
             effective = set(baseline) if baseline is not None else None
+            known = (
+                INPUT_MODALITY_CAPABILITIES
+                if prefix == "input_"
+                else OUTPUT_MODALITY_CAPABILITIES
+            )
             for record in records:
-                if not record.capability.startswith(prefix):
+                if (
+                    record.capability not in known
+                    or record.probe_version != MODEL_CAPABILITY_PROBE_VERSION
+                ):
                     continue
                 modality = record.capability[len(prefix):]
                 if record.status == "passed":
@@ -1806,12 +1834,12 @@ class PoolManager:
                         if pool_config and pool_config.zdr and not s.zdr_ok:
                             self._drop_stickiness(key)
                             break
-                        _sticky_plan = self._value_plans.get(s.provider)
+                        _sticky_policy = self._value_policies.get(s.provider)
                         if (
                             pool_config
                             and pool_config.zdr
-                            and _sticky_plan is not None
-                            and _sticky_plan.trains_on_data
+                            and _sticky_policy is not None
+                            and _sticky_policy.trains_on_data
                         ):
                             self._drop_stickiness(key)
                             break
@@ -2003,8 +2031,8 @@ class PoolManager:
             # from ZDR pools even when its registry entry sets zdr_ok — the
             # score can never soften this (see tusker_gateway/value.py).
             if pool_config and pool_config.zdr:
-                _plan = self._value_plans.get(s.provider)
-                if _plan is not None and _plan.trains_on_data:
+                _policy = self._value_policies.get(s.provider)
+                if _policy is not None and _policy.trains_on_data:
                     _exclude(s, "zdr_policy", "trains_on_data")
                     if len(filtered_zdr_models) < 12:
                         filtered_zdr_models.append(
@@ -2355,12 +2383,38 @@ class PoolManager:
                 (provider, model): float(score)
                 for provider, model, score in quality_list
             }
+            # Feed measured window latencies into the speed term. Passing {}
+            # here scored every candidate at the neutral speed, so the
+            # latency term never differentiated routes; the read shares
+            # rank()'s cache, so selection adds no extra store round trip.
+            # Any failure degrades to unknown evidence, never to a failed
+            # selection.
+            try:
+                measured_latencies = (
+                    self._quality.avg_latencies(
+                        [(c.provider, c.model) for c in candidates]
+                    )
+                    if self._quality is not None
+                    else {}
+                )
+            except Exception:
+                measured_latencies = {}
+            # The catalog registry is assigned after construction (app
+            # startup binds it explicitly); bind lazily too so every
+            # other construction path still reaches list pricing.
+            _cost_model = self._value_cost_model
+            if (
+                getattr(_cost_model, "_registry", None) is None
+                and self.catalog_registry is not None
+            ):
+                _bind = getattr(_cost_model, "bind_registry", None)
+                if callable(_bind):
+                    _bind(self.catalog_registry)
             value_scores = score_candidates(
                 pool_name=pool_name,
                 candidates=[(c.provider, c.model) for c in candidates],
                 quality_scores=quality_by_pair,
-                latency_ms={},
-                plans=self._value_plans,
+                latency_ms=measured_latencies,
                 intel=self._value_intel,
                 ranks_by_slug={
                     slug: row[1]
@@ -2368,7 +2422,6 @@ class PoolManager:
                 },
                 cost_model=self._value_cost_model,
                 input_fraction=self._value_usage_mix.input_fraction(pool_name),
-                pacer=self._value_pacer,
             )
             value_ranked = sorted(
                 value_scores, key=lambda s: s.final, reverse=True

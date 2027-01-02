@@ -153,14 +153,18 @@ forwards that value to the child as `OPENCODE_API_KEY`. There is no separate
 gateway HTTP `opencode-zen` provider.
 
 Each request runs from a private temporary working directory with project
-configuration and default plugins disabled. Text-only requests do not inject
-custom OpenCode config. Tool requests use MCP-only inline config with
-request-scoped gateway proxies; the proxy returns calls to the connected
-harness and never executes them. Do not add custom OpenCode `permission`
-rules here: testing showed that they make OpenCode Zen return HTTP 403
-("free tier can only be used from within OpenCode"). The CLI's own
-non-interactive permission handling remains in effect for other tools, so
-operators should also review any global CLI configuration used by the gateway.
+configuration and default plugins disabled. Tool requests use MCP-only inline
+config with request-scoped gateway proxies; the proxy returns calls to the
+connected harness and never executes them. Requests without client-declared
+tools get a request-scoped config that denies all OpenCode permissions so the
+CLI's built-in shell/read/edit/web tools are not exposed to the model; image
+requests add the model image-modality override to the same config. Do not add
+custom OpenCode `permission` rules to tool requests: testing showed that they
+make OpenCode Zen return HTTP 403 ("free tier can only be used from within
+OpenCode"). The CLI's own non-interactive permission handling remains in
+effect for other tools, so operators should also review any global CLI
+configuration used by the gateway. Text-only requests served by the warm
+server use the shared warm config instead of per-request config.
 Follow-up tool calls and results are replayed as transcript history. The
 gateway image includes the pinned OpenCode v2 CLI executable (currently
 2.0.30). Production explicitly enables this adapter and includes

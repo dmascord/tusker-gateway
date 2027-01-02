@@ -198,8 +198,17 @@ async def run_privacy_qualification(
     semaphore = asyncio.Semaphore(max(1, max_concurrency))
     timeout = aiohttp.ClientTimeout(total=timeout_secs, sock_read=timeout_secs)
 
-    async def one(pair: tuple[str, str]) -> dict[str, Any]:
+    async def one(pair: tuple[str, str]) -> dict[str, Any] | None:
         async with semaphore:
+            # Per-probe quarantine re-check (see structured runner): a
+            # sibling probe's 429 may have cooled the provider mid-batch.
+            try:
+                from tusker_gateway.cooldown import global_tracker
+
+                if global_tracker().is_cooldown(pair[0], pair[1]):
+                    return None
+            except Exception:
+                pass
             async with aiohttp.ClientSession(timeout=timeout) as session:
                 result = await probe_privacy_model(
                     config,
@@ -221,7 +230,8 @@ async def run_privacy_qualification(
             )
             return result
 
-    return await asyncio.gather(*(one(pair) for pair in pairs))
+    gathered = await asyncio.gather(*(one(pair) for pair in pairs))
+    return [result for result in gathered if result is not None]
 
 
 def main(argv: list[str] | None = None) -> int:

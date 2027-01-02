@@ -1435,6 +1435,37 @@ def test_unavailable_reason_separates_empty_and_cooling_pools() -> None:
     assert "codex-1:credential_cooling" in detail
 
 
+def test_unavailable_reason_ignores_model_unsupported_in_retry_after() -> None:
+    """Mixed unsupported+reenrollment should not look like a 0s cooling window."""
+    from tusker_gateway.passthrough import CodexTokenRotator
+
+    rotator = CodexTokenRotator(
+        [
+            {
+                "label": "codex-1",
+                "access_token": "expired-access",
+                "refresh_token": "dead-refresh",
+                "expires_at_ms": int((time.time() - 60) * 1000),
+                "account_user_id": "user-1",
+            },
+            {"label": "codex-2", "access_token": "access-2", "account_user_id": "user-2"},
+            {"label": "codex-3", "access_token": "access-3", "account_user_id": "user-3"},
+        ],
+        provider="openai-codex",
+    )
+    rotator._refresh_failed_until[0] = time.time() + 86400
+    rotator._refresh_failed_reason[0] = "permanent"
+    assert rotator.exclude_model_for_token("access-2", "gpt-5.6-sol")
+    assert rotator.exclude_model_for_token("access-3", "gpt-5.6-sol")
+
+    reason, retry_after, detail = rotator.unavailable_reason("gpt-5.6-sol")
+
+    assert reason == "all_credentials_need_reenrollment"
+    assert retry_after is None
+    assert "codex-2:model_unsupported(0s)" in detail
+    assert "codex-1:refresh_token_rejected" in detail
+
+
 def test_oauth_unavailable_error_carries_the_pool_retry_window() -> None:
     from tusker_gateway.passthrough import _oauth_credentials_unavailable
 

@@ -117,6 +117,48 @@ def _warm_bridge_config(broker_dir: Path) -> dict[str, Any]:
     }}}}
 
 
+def _image_modality_config(cli_model: str) -> dict[str, Any]:
+    """Override stale OpenCode registry image metadata for a model.
+
+    OpenCode v2.4.2 declares some vision-capable Zen models (notably
+    ``opencode/big-pickle``) as text-only, so the CLI drops attached images
+    unless the request config explicitly widens the model's input modalities.
+    The modality qualification probe still verifies actual image support.
+    """
+    _, model_id = cli_model.split("/", 1)
+    return {
+        "provider": {
+            "opencode": {
+                "models": {
+                    model_id: {
+                        "modalities": {
+                            "input": ["text", "image"],
+                            "output": ["text"],
+                        },
+                    },
+                },
+            },
+        },
+    }
+
+
+def _no_builtin_tools_config() -> dict[str, Any]:
+    """Disable OpenCode's built-in agent tools for tool-less requests.
+
+    The default ``build`` agent exposes shell/read/edit/web tools against the
+    isolated request directory even when the caller declared no gateway tools.
+    Those local tools must not run for plain gateway requests or modality
+    probes: a model can otherwise spend the whole attempt budget on a shell
+    inspection loop (big-pickle did this while reading an attached probe PNG),
+    and the worker filesystem is outside the client's requested tool surface.
+    """
+    return {
+        "permissions": [
+            {"action": "*", "resource": "*", "effect": "deny"},
+        ],
+    }
+
+
 def _write_project_config(directory: Path, config: dict[str, Any]) -> None:
     """Write the request or warm-server MCP config where OpenCode reads it."""
     (directory / "opencode.json").write_text(
@@ -179,6 +221,11 @@ _RATE_LIMIT_PATTERNS = (
     r"429\s+too\s+many\s+requests",
     r"too\s+many\s+requests",
     r"rate[_ -]?limit(?:ed|ing|s)?\b",
+    # OpenCode reports exhausted free allowance as provider.free-limit and
+    # FreeUsageLimitError; its envelope may not include the words "rate limit".
+    r"provider\.free-limit",
+    r"freeusagelimiterror",
+    r"free usage limit reached",
     r"try again in \d+ ?(seconds?|minutes?|hours?|days?)",
 )
 _RATE_LIMIT_RE = re.compile("|".join(_RATE_LIMIT_PATTERNS), re.IGNORECASE)
@@ -222,11 +269,15 @@ def _cli_failure_error(diagnostics: bytes) -> ProviderError:
             "OpenCode CLI rejected the model as deprecated or unavailable"
         )
     if _RATE_LIMIT_RE.search(text):
+        retry_after: dict[str, str] = {}
+        retry_ms = re.search(r"[\"']?retryAfterMs[\"']?\s*:\s*[\"']?(\d+)", text)
+        if retry_ms:
+            retry_after["Retry-After"] = str(max(1, (int(retry_ms.group(1)) + 999) // 1000))
         return RateLimitError(
             "OpenCode CLI rate limit exceeded; retry shortly.",
             code="rate_limit_exceeded",
             body=text,
-            headers={},
+            headers=retry_after,
         )
     return ProviderError("OpenCode CLI request failed", code="opencode_cli_failed")
 
@@ -576,7 +627,11 @@ class OpenCodeCLIAdapter:
             )
             call_file: Path | None = None
             config: dict[str, Any] = {}
-            if tool_manifest:
+            if has_images:
+                config.update(_image_modality_config(cli_model))
+            if not tool_manifest:
+                config.update(_no_builtin_tools_config())
+            else:
                 manifest_file = temp_dir / "tools.json"
                 call_file = temp_dir / "tool-call.json"
                 manifest_file.write_text(json.dumps(tool_manifest), encoding="utf-8")
@@ -594,11 +649,12 @@ class OpenCodeCLIAdapter:
                         },
                     },
                 }
+            if config:
                 _write_project_config(temp_dir, config)
                 # Project config is disabled in _child_env() for isolation, so
                 # OpenCode would never read the file we just wrote. Load it
-                # explicitly so the request-scoped gateway MCP bridge is
-                # available to the model.
+                # explicitly so the request-scoped MCP bridge and image
+                # modality override are available to the model.
                 env["OPENCODE_CONFIG"] = str(temp_dir / "opencode.json")
                 env.pop("OPENCODE_CONFIG_CONTENT", None)
 
@@ -632,7 +688,11 @@ class OpenCodeCLIAdapter:
             )
             call_file: Path | None = None
             config: dict[str, Any] = {}
-            if tool_manifest:
+            if has_images:
+                config.update(_image_modality_config(cli_model))
+            if not tool_manifest:
+                config.update(_no_builtin_tools_config())
+            else:
                 manifest_file = temp_dir / "tools.json"
                 call_file = temp_dir / "tool-call.json"
                 manifest_file.write_text(json.dumps(tool_manifest), encoding="utf-8")
@@ -653,15 +713,17 @@ class OpenCodeCLIAdapter:
                         },
                     },
                 }
-                # Do not set OpenCode's `permission` config here. OpenCode Zen
-                # free-tier auth rejects CLI requests with custom permission
-                # rules (403), while MCP-only config works and its run command
-                # auto-rejects permission prompts in non-interactive mode.
+                # Do not set OpenCode's `permission` config in tool requests.
+                # OpenCode Zen free-tier auth rejected CLI requests with custom
+                # permission rules in earlier tests (403), while MCP-only config
+                # works and its run command auto-rejects permission prompts in
+                # non-interactive mode.
+            if config:
                 _write_project_config(temp_dir, config)
                 # Project config is disabled in _child_env() for isolation, so
                 # OpenCode would never read the file we just wrote. Load it
-                # explicitly so the request-scoped gateway MCP bridge is
-                # available to the model.
+                # explicitly so the request-scoped MCP bridge and image
+                # modality override are available to the model.
                 env["OPENCODE_CONFIG"] = str(temp_dir / "opencode.json")
                 env.pop("OPENCODE_CONFIG_CONTENT", None)
             # The model must not inherit the gateway's working tree as its

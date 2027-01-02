@@ -132,7 +132,14 @@ class PersistentCooldownStore:
         until_epoch: float,
         updated_at: float,
     ) -> None:
-        """Store the longest active provider-wide cooldown."""
+        """Store the longest active provider-wide cooldown.
+
+        Only advance ``updated_at`` when the window is actually extended. A
+        shorter/later mirror must not re-anchor ``updated_at`` to now, because
+        hydration caps legacy oversized rows at ``updated_at + cap``; bumping
+        the anchor would turn an already-capped row into a fresh cap-length
+        quarantine (and ``purge_expired`` keys off the raw ``until_epoch``).
+        """
         greatest = "GREATEST" if getattr(conn, "is_postgres", False) else "MAX"
         conn.execute(
             f"""
@@ -140,7 +147,11 @@ class PersistentCooldownStore:
             VALUES (?, ?, ?)
             ON CONFLICT(provider) DO UPDATE SET
                 until_epoch = {greatest}(provider_cooldowns.until_epoch, excluded.until_epoch),
-                updated_at = excluded.updated_at
+                updated_at = CASE
+                    WHEN excluded.until_epoch > provider_cooldowns.until_epoch
+                    THEN excluded.updated_at
+                    ELSE provider_cooldowns.updated_at
+                END
             """,
             (provider, until_epoch, updated_at),
         )
@@ -193,16 +204,32 @@ class PersistentCooldownStore:
         logger.info('hydrated %d capacity group cooldowns from store', loaded)
         return loaded
 
+    @staticmethod
+    def _capped_provider_remaining(
+        until_epoch: float, updated_at: float | None, now_wall: float
+    ) -> float:
+        """Remaining provider-wide window, anchored at the row's update.
+
+        Rows written before the provider-wide mirror cap existed can hold
+        multi-week windows (ollama-cloud to 2027-01-05, workers-ai to
+        2027-01-09 in production). Restoring them verbatim quarantined
+        the whole provider with nothing re-probing it. Anchoring the cap
+        at ``updated_at + cap`` (not ``now + cap``) lets a legacy row
+        expire on its own schedule instead of sliding forever.
+        """
+        cap_until = (updated_at or now_wall) + provider_wide_cooldown_cap()
+        return min(until_epoch, cap_until) - now_wall
+
     def is_provider_active(self, provider: str) -> bool:
         """Return True if provider cooldown is still active."""
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT until_epoch FROM provider_cooldowns WHERE provider = ?",
+                "SELECT until_epoch, updated_at FROM provider_cooldowns WHERE provider = ?",
                 (provider,),
             ).fetchone()
         if not row:
             return False
-        return row[0] > time.time()
+        return self._capped_provider_remaining(row[0], row[1], time.time()) > 0
 
     def hydrate_providers(self, tracker: CooldownTracker) -> int:
         """Load active provider cooldowns into an in-memory `CooldownTracker`.
@@ -218,10 +245,12 @@ class PersistentCooldownStore:
         loaded = 0
         removed = 0
         with self._connect() as conn:
-            for provider, until_epoch, _updated in conn.execute(
+            for provider, until_epoch, updated_at in conn.execute(
                 "SELECT provider, until_epoch, updated_at FROM provider_cooldowns"
             ):
-                remaining = until_epoch - now_wall
+                remaining = self._capped_provider_remaining(
+                    until_epoch, updated_at, now_wall
+                )
                 if remaining <= 0:
                     continue
                 if provider.lower() in MODEL_SCOPED_COOLDOWN_PROVIDERS:
@@ -255,17 +284,27 @@ class PersistentCooldownStore:
 
     def purge_expired(self) -> int:
         """Remove cooldown rows whose window has elapsed. Returns deleted count."""
+        now = time.time()
+        cap = provider_wide_cooldown_cap()
         with self._connect() as conn:
             cur = conn.execute(
-                "DELETE FROM cooldowns WHERE until_epoch <= ?", (time.time(),)
+                "DELETE FROM cooldowns WHERE until_epoch <= ?", (now,)
             )
             group_cur = conn.execute(
                 "DELETE FROM capacity_group_cooldowns WHERE until_epoch <= ?",
-                (time.time(),),
+                (now,),
             )
+            # Provider rows written before mirror capping can keep a raw
+            # ``until_epoch`` far in the future while ``updated_at + cap`` has
+            # already elapsed. Those rows are inert after hydration but would
+            # otherwise live forever and can be re-anchored by a bad upsert.
             provider_cur = conn.execute(
-                "DELETE FROM provider_cooldowns WHERE until_epoch <= ?",
-                (time.time(),),
+                """
+                DELETE FROM provider_cooldowns
+                WHERE until_epoch <= ?
+                   OR (COALESCE(updated_at, 0) + ?) <= ?
+                """,
+                (now, cap, now),
             )
             conn.commit()
         count = cur.rowcount + group_cur.rowcount + provider_cur.rowcount
@@ -323,10 +362,12 @@ class PersistentCooldownStore:
                     continue
                 tracker.cooldown(provider, model, remaining)
                 loaded += 1
-            for provider, until_epoch in conn.execute(
-                "SELECT provider, until_epoch FROM provider_cooldowns"
+            for provider, until_epoch, updated_at in conn.execute(
+                "SELECT provider, until_epoch, updated_at FROM provider_cooldowns"
             ):
-                remaining = until_epoch - now_wall
+                remaining = self._capped_provider_remaining(
+                    until_epoch, updated_at, now_wall
+                )
                 if remaining <= 0:
                     continue
                 # A model-scoped provider no longer keeps provider-wide mirror
@@ -385,7 +426,8 @@ class PersistentCooldownStore:
             ):
                 if expires_at is not None and expires_at <= now:
                     continue
-                mark_permanently_failed(provider, model)
+                remaining = (expires_at - now) if expires_at is not None else None
+                mark_permanently_failed(provider, model, seconds=remaining)
                 loaded += 1
         logger.info('hydrated %d permanent failure markers from store', loaded)
         return loaded

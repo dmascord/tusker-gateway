@@ -1084,9 +1084,14 @@ class OpenCodeCLICatalog(CatalogClient):
     the key-filtered HTTP catalog omits CLI-only free models, so it
     cannot act as an intersection filter.
 
-    The CLI supports text and base64 image input; entries advertise both
-    modalities explicitly. Any failure raises so the base class keeps the
-    last-good snapshot; an empty list is treated as a glitch, not as every free model being retired at once.
+    ``opencode models`` reports model names only: it does not say which
+    models accept images. The CLI can materialize a base64 image block into a
+    ``run --file`` attachment, but passing the file does not prove the model
+    can see it (text-only free models answer HTTP 200 with a refusal). Entries
+    therefore leave input modalities unknown; image admission requires a
+    current passing modality probe. Any failure raises so the base class keeps
+    the last-good snapshot; an empty list is treated as a glitch, not as every
+    free model being retired at once.
     """
 
     provider = "opencode-cli"
@@ -1140,7 +1145,7 @@ class OpenCodeCLICatalog(CatalogClient):
                     model=model,
                     raw=raw,
                     context_window=extract_published_context_window(raw),
-                    input_modalities=frozenset({"text", "image"}),
+                    input_modalities=None,
                     output_modalities=frozenset({"text"}),
                 )
             )

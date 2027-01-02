@@ -16,7 +16,10 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from tusker_gateway.cooldown import CooldownTracker, global_tracker
-from tusker_gateway.endpoints import _is_loopback_qualification_probe
+from tusker_gateway.endpoints import (
+    _allows_qualification_breaker_probe,
+    _is_loopback_qualification_probe,
+)
 
 from .conftest import HEADERS_AUTH
 
@@ -80,6 +83,32 @@ async def test_direct_route_outside_cooldown_still_dispatches(app, client):
 
     assert response.status == 200
     mock_chat.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_direct_route_permanently_failed_does_not_reach_upstream(app, client):
+    """A known-dead explicit route must fail locally, not dispatch upstream."""
+    from tusker_gateway.cooldown import mark_permanently_failed
+
+    mark_permanently_failed("zai", "glm-5.3-flash")
+
+    with patch(
+        "tusker_gateway.endpoints.PassthroughClient.chat",
+        new_callable=AsyncMock,
+    ) as mock_chat:
+        response = await client.post(
+            "/v1/chat/completions",
+            json={
+                "model": "zai/glm-5.3-flash",
+                "messages": [{"role": "user", "content": "hi"}],
+            },
+            headers=HEADERS_AUTH,
+        )
+
+    assert response.status == 400
+    mock_chat.assert_not_awaited()
+    payload = await response.json()
+    assert payload["error"]["code"] == "provider_route_unavailable"
 
 
 @pytest.mark.asyncio
@@ -196,3 +225,19 @@ def test_external_qualification_header_is_not_exempt():
 
 def test_request_without_qualification_header_is_not_exempt():
     assert _is_loopback_qualification_probe(_request({})) is False
+
+
+def test_all_loopback_qualification_headers_may_probe_open_breaker():
+    for header in (
+        "X-Tusker-Tool-Qualification",
+        "X-Tusker-Modality-Qualification",
+        "X-Tusker-Structured-Qualification",
+    ):
+        assert _allows_qualification_breaker_probe(_request({header: "v1"})) is True
+    assert _allows_qualification_breaker_probe(_request({})) is False
+    assert (
+        _allows_qualification_breaker_probe(
+            _request({"X-Tusker-Modality-Qualification": "v1"}, remote="10.0.0.5")
+        )
+        is False
+    )

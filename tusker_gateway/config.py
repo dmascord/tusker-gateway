@@ -325,20 +325,17 @@ def load_config() -> dict[str, Any]:
         p.strip() for p in _parse_env_list("TUSKER_AUTHORITATIVE_CATALOG_PROVIDERS") if p.strip()
     ]
 
-    # Normalized provider registry and API-key map.
-    raw_provider_plans = os.environ.get("TUSKER_PROVIDER_PLANS", "").strip()
+    # Provider privacy policy is independent of model price and quota routing.
+    raw_provider_policies = os.environ.get("TUSKER_PROVIDER_POLICIES", "").strip()
     try:
-        config["provider_plans"] = json.loads(raw_provider_plans) if raw_provider_plans else {}
-    except (TypeError, ValueError):
-        logger.warning("invalid TUSKER_PROVIDER_PLANS JSON; ignoring")
-        config["provider_plans"] = {}
-    try:
-        config["budget_pacing_threshold"] = float(
-            os.environ.get("TUSKER_BUDGET_PACING_THRESHOLD", "0.8")
+        config["provider_policies"] = (
+            json.loads(raw_provider_policies) if raw_provider_policies else {}
         )
     except (TypeError, ValueError):
-        config["budget_pacing_threshold"] = 0.8
+        logger.warning("invalid TUSKER_PROVIDER_POLICIES JSON; ignoring")
+        config["provider_policies"] = {}
 
+    # Normalized provider registry and API-key map.
     config["providers"] = _load_providers()
     raw_providers: dict[str, str] = {}
     json_raw = os.environ.get("PROVIDER_API_KEYS", "").strip()

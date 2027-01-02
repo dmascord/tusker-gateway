@@ -125,7 +125,11 @@ async def test_stream_normalizer_promotes_fullwidth_dsml_calls():
 async def test_stream_diagnostics_deduplicates_identical_native_frames(
     monkeypatch, caplog,
 ):
-    """Repeated native-tool SSE fragments must not flood the INFO log."""
+    """Repeated native-tool SSE fragments must not flood the log.
+
+    The per-chunk diagnostics now log at DEBUG (one long tool turn could
+    emit thousands of INFO lines); the signature dedup still applies.
+    """
     from tusker_gateway.endpoints import _normalize_stream
 
     monkeypatch.setenv("TUSKER_TOOL_DIAGNOSTICS", "true")
@@ -151,7 +155,7 @@ async def test_stream_diagnostics_deduplicates_identical_native_frames(
         yield b'data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}\n\n'
         yield b"data: [DONE]\n\n"
 
-    with caplog.at_level(logging.INFO, logger="tusker_gateway.endpoints"):
+    with caplog.at_level(logging.DEBUG, logger="tusker_gateway.endpoints"):
         async for _ in _normalize_stream(stream(), provider="test", model="m"):
             pass
 

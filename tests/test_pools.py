@@ -2073,6 +2073,68 @@ def test_explicit_text_only_route_cannot_be_admitted_by_stale_image_probe():
         assert manager.select("code", required_input_modalities={"image"}) is None
 
 
+def test_older_modality_probe_evidence_is_not_authoritative(tmp_path):
+    """v2 accepted HTTP 200 refusals as passed image probes.
+
+    Stale advertised/passed rows from that contract must not keep admitting
+    text-only opencode-cli free models for image requests.
+    """
+    manager = PoolManager(
+        {
+            "pools": {
+                "code": PoolConfig(
+                    name="code",
+                    models=[
+                        {
+                            "provider": "opencode-cli",
+                            "model": "iceman-free",
+                            "auto_discovered": True,
+                        },
+                        {
+                            "provider": "opencode-cli",
+                            "model": "flint-v1.1-free",
+                            "auto_discovered": True,
+                        },
+                    ],
+                ),
+            },
+            "quality_db_path": str(tmp_path / "quality.db"),
+            "model_capability_db_path": str(tmp_path / "model-capability.db"),
+            "excluded_providers": [],
+            "provider_api_keys": {"opencode-cli": "k-opencode"},
+        }
+    )
+    manager._model_capability_db.record(
+        provider="opencode-cli",
+        model="iceman-free",
+        capability="input_image",
+        status="passed",
+        source="modality_probe",
+        probe_version="model-capability-v2",
+    )
+    manager._model_capability_db.record(
+        provider="opencode-cli",
+        model="flint-v1.1-free",
+        capability="input_image",
+        status="advertised",
+        source="catalog",
+        probe_version="model-capability-v2",
+    )
+    assert manager.select("code", required_input_modalities={"image"}) is None
+
+    manager._model_capability_db.record(
+        provider="opencode-cli",
+        model="iceman-free",
+        capability="input_image",
+        status="passed",
+        source="modality_probe",
+    )
+    assert manager.select("code", required_input_modalities={"image"}) == (
+        "opencode-cli",
+        "iceman-free",
+    )
+
+
 def test_unknown_non_text_modalities_are_not_eligible_without_evidence():
     with tempfile.TemporaryDirectory() as tmpdir:
         manager = PoolManager(
@@ -2255,6 +2317,19 @@ def test_language_restricted_chat_models_are_not_general_candidates():
     # not about dropping the provider entirely.
     assert is_general_chat_model("groq", "openai/gpt-oss-120b") is True
     assert is_general_chat_model("groq", "groq/compound-mini") is True
+
+
+def test_media_generation_models_are_not_general_candidates():
+    assert is_general_chat_model("google", "models/lyria-3-clip-preview") is False
+    assert is_general_chat_model("google", "models/lyria-3-pro-preview") is False
+    assert is_general_chat_model("google", "models/lyria-4") is False
+    assert is_general_chat_model("github-copilot", "gpt-image-2.5-flare") is False
+    # Narrow provider/model-scoped omni exclusions; do not block legitimate
+    # chat models whose names contain "omni".
+    assert is_general_chat_model("google", "models/gemini-omni-1.1-flash") is False
+    assert is_general_chat_model("workers-ai", "@cf/cloudflare/clef-omni") is False
+    assert is_general_chat_model("openrouter", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free") is True
+    assert is_general_chat_model("commandcode", "Qwen/Qwen3.8-Omni-Flash") is True
 
 
 def test_selection_filters_catalog_models_without_tools_or_images():

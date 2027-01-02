@@ -46,6 +46,7 @@ def test_opencode_and_kilo_routes_are_code_only_and_explicitly_enabled():
     assert env["TUSKER_OPENCODE_CLI_API_KEY"]["valueFrom"]["secretKeyRef"]["key"] == (
         "OPENCODE_ZEN_API_KEY"
     )
+    assert "PROVIDER_META_API_KEY" not in env
 
 
 def test_code_pool_opts_into_opencode_cli_auto_catalog():
@@ -75,7 +76,7 @@ def test_privacy_pool_prefers_local_route_but_keeps_apim_fallback():
         for item in privacy["models"]
     }
 
-    assert routes[("mlx-mac", "qwen3.8-27b")]["weight"] == 1.0
+    assert routes[("mlx-mac", "inkling-2-mini:26b-a5b-nvfp4")]["weight"] == 1.0
     assert routes[("apim", "gpt-5.6-luna")]["weight"] == 0.05
     assert privacy["zdr"] is True
 
@@ -110,4 +111,19 @@ def test_codex_gpt_6_luna_is_a_static_route_in_code_and_privacy():
     # It must not displace the local MLX routes in the privacy pool: a low
     # weight reduces its selection probability within the top quality tier.
     assert privacy_routes[("openai-codex", "gpt-6-luna")]["weight"] == 0.05
-    assert privacy_routes[("mlx-mac", "qwen3.8-27b")]["weight"] == 1.0
+    assert privacy_routes[("mlx-mac", "inkling-2-mini:26b-a5b-nvfp4")]["weight"] == 1.0
+
+
+def test_production_attempt_idle_budget_matches_upstream_sock_read():
+    """The per-attempt idle budget must not undercut the socket read window.
+
+    Production sets TUSKER_UPSTREAM_SOCK_READ_SECS=90, but the attempt
+    budget defaulted to 45s, so a healthy silent upstream (non-streaming
+    completion or a reasoning phase with no chunks) was cancelled at 45s
+    and the request walked the failover chain burning the whole 300s
+    aggregate budget. The env default is the production knob; pin it here
+    so the two windows cannot drift apart again silently.
+    """
+    env = _deployment_env()
+    assert env["TUSKER_UPSTREAM_SOCK_READ_SECS"]["value"] == "90"
+    assert env["TUSKER_PROVIDER_ATTEMPT_TIMEOUT_SECS"]["value"] == "90"

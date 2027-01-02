@@ -56,6 +56,34 @@ def test_modality_runner_probes_ollama_cloud_without_catalog_image_metadata():
     ) == [("ollama-cloud", "glm-5.3-flash")]
 
 
+def test_modality_runner_probes_opencode_cli_without_catalog_image_metadata():
+    """The CLI model list has no modality metadata, so image needs a probe."""
+    from types import SimpleNamespace
+
+    manager = SimpleNamespace(
+        models={
+            "code": [
+                SimpleNamespace(
+                    provider="opencode-cli",
+                    model="iceman-free",
+                    input_modalities=None,
+                ),
+            ]
+        },
+        _catalog_entry_for=lambda spec: None,
+    )
+
+    assert _candidate_pairs(
+        manager,
+        object(),
+        ["code"],
+        modality="image",
+        include_unadvertised=False,
+        providers=set(),
+        model_pairs=set(),
+    ) == [("opencode-cli", "iceman-free")]
+
+
 class _Response:
     def __init__(self, status: int, body: Any, headers: dict[str, str] | None = None):
         self.status = status
@@ -159,10 +187,31 @@ def test_model_capability_db_keeps_unsupported_as_authoritative(tmp_path):
     assert record.transient is False
 
 
+def test_model_capability_db_catalog_refresh_replaces_older_probe_evidence(tmp_path):
+    db = ModelCapabilityDB(str(tmp_path / "model-capability.db"))
+    db.record(
+        provider="groq",
+        model="vision/model",
+        capability="input_image",
+        status="passed",
+        source="modality_probe",
+        probe_version="model-capability-v2",
+    )
+    record = db.record(
+        provider="groq",
+        model="vision/model",
+        capability="input_image",
+        status="advertised",
+        source="catalog",
+    )
+    assert record.status == "advertised"
+    assert record.probe_version == MODEL_CAPABILITY_PROBE_VERSION
+
+
 @pytest.mark.asyncio
 async def test_probe_input_model_records_only_safe_result_shape():
     session = _Session(_Response(200, {
-        "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+        "choices": [{"message": {"role": "assistant", "content": "green"}}],
     }))
 
     result = await probe_input_model(
@@ -181,7 +230,59 @@ async def test_probe_input_model_records_only_safe_result_shape():
     assert session.calls[0][0] == "http://gateway.test/v1/chat/completions"
     payload = session.calls[0][1]["json"]
     assert payload["model"] == "openrouter::vision/model"
+    assert payload["messages"][0]["content"][0]["type"] == "text"
+    assert "middle" in payload["messages"][0]["content"][0]["text"]
+    assert "Do not call any tools" in payload["messages"][0]["content"][0]["text"]
     assert payload["messages"][0]["content"][1]["type"] == "image_url"
+
+
+@pytest.mark.asyncio
+async def test_probe_input_model_rejects_http_200_model_refusal():
+    """A text-only model's polite refusal is not a passed image probe."""
+    session = _Session(_Response(200, {
+        "choices": [{
+            "message": {
+                "role": "assistant",
+                "content": (
+                    "I can\u2019t view the image because this model doesn\u2019t "
+                    "support image input."
+                ),
+            },
+        }],
+    }))
+
+    result = await probe_input_model(
+        session,
+        base_url="http://gateway.test",
+        api_key="gateway-key",
+        provider="opencode-cli",
+        model="iceman-free",
+        modality="image",
+    )
+
+    assert result["status"] == "unsupported"
+    assert result["http_status"] == 200
+    assert result["failure_class"] == "modality_refused"
+
+
+@pytest.mark.asyncio
+async def test_probe_input_model_requires_image_fixture_observation():
+    """HTTP 200 with unrelated text must not satisfy the image probe."""
+    session = _Session(_Response(200, {
+        "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+    }))
+
+    result = await probe_input_model(
+        session,
+        base_url="http://gateway.test",
+        api_key="gateway-key",
+        provider="opencode-cli",
+        model="text-only-free",
+        modality="image",
+    )
+
+    assert result["status"] == "unsupported"
+    assert result["failure_class"] == "image_evidence_mismatch"
 
 
 @pytest.mark.asyncio
@@ -210,7 +311,16 @@ def test_probe_payloads_cover_supported_input_shapes():
     assert _messages_for_modality("image")[0]["content"][1]["type"] == "image_url"
     assert _messages_for_modality("audio")[0]["content"][1]["type"] == "input_audio"
     assert _messages_for_modality("video")[0]["content"][1]["type"] == "video_url"
-    assert MODEL_CAPABILITY_PROBE_VERSION == "model-capability-v2"
+    assert MODEL_CAPABILITY_PROBE_VERSION == "model-capability-v3"
+
+
+def test_image_modality_prompt_only_discourages_tools_for_modality_probe():
+    """The composite probe still needs the model to call its client tool."""
+    default_prompt = _messages_for_modality("image")[0]["content"][0]["text"]
+    direct_prompt = _messages_for_modality("image", no_tools=True)[0]["content"][0]["text"]
+    assert "Do not call any tools" not in default_prompt
+    assert "Do not call any tools" in direct_prompt
+    assert "middle horizontal stripe" in direct_prompt
 
 def test_known_capabilities_include_image_tools():
     from tusker_gateway.model_capability import KNOWN_CAPABILITIES
@@ -304,6 +414,59 @@ def test_probe_image_middle_stripe_matches_composite_probe_answer():
     assert pixel(width // 2, height // 2) == named[IMAGE_PROBE_COLOR]
     assert pixel(width // 2, 0) != named[IMAGE_PROBE_COLOR]
     assert pixel(width // 2, height - 1) != named[IMAGE_PROBE_COLOR]
+
+
+def test_direct_opencode_cli_image_route_requires_current_probe(tmp_path):
+    from tusker_gateway.endpoints import _direct_route_supports_modalities
+
+    body = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "what is in this image?"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+                ],
+            }
+        ]
+    }
+    db = ModelCapabilityDB(str(tmp_path / "model-capability.db"))
+
+    assert not _direct_route_supports_modalities(
+        "opencode-cli", "iceman-free", body, capability_db=db
+    )
+    # The modality runner still needs to reach the upstream to establish
+    # evidence for a model whose capability is unknown.
+    assert _direct_route_supports_modalities(
+        "opencode-cli",
+        "iceman-free",
+        body,
+        capability_db=db,
+        allow_unprobed=True,
+    )
+
+    db.record(
+        provider="opencode-cli",
+        model="iceman-free",
+        capability="input_image",
+        status="passed",
+        source="modality_probe",
+        probe_version="model-capability-v2",
+    )
+    assert not _direct_route_supports_modalities(
+        "opencode-cli", "iceman-free", body, capability_db=db
+    )
+
+    db.record(
+        provider="opencode-cli",
+        model="iceman-free",
+        capability="input_image",
+        status="passed",
+        source="modality_probe",
+    )
+    assert _direct_route_supports_modalities(
+        "opencode-cli", "iceman-free", body, capability_db=db
+    )
 
 
 def test_successful_media_capability_records_are_provider_model_scoped(tmp_path):

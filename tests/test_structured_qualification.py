@@ -224,6 +224,55 @@ async def test_quarantined_routes_send_no_further_probe_http(monkeypatch, tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_batch_skips_siblings_once_provider_cools_down_mid_batch(
+    monkeypatch, tmp_path
+):
+    """A batch snapshot must not keep probing into a fresh quarantine.
+
+    Regression (2026-12-29): structured candidates were quarantine-checked
+    once at batch build; when the first probe's 429 cooled the provider,
+    the loop still dispatched every sibling upstream (loopback probes
+    bypass the gateway cooldown gate by design), writing a 3600s
+    cooldown and a breaker failure per route.
+    """
+    manager = PoolManager(_structured_config(tmp_path, [
+        {"provider": "synthetic", "model": "first"},
+        {"provider": "synthetic", "model": "second"},
+    ]))
+    monkeypatch.setenv("API_KEYS", "gateway-key")
+    probed: list[str] = []
+
+    async def handler(request):
+        payload = await request.json()
+        probed.append(payload["model"])
+        if payload["model"].endswith("first"):
+            # Mirror what the gateway records for a quota 429 (model
+            # cooldown + capped provider-wide mirror) mid-batch.
+            global_tracker().cooldown("synthetic", "first", 3600)
+            return web.json_response({"error": "quota exceeded"}, status=429)
+        return web.json_response({
+            "choices": [{"message": {"content": '{"ok": true}'}}],
+        })
+
+    app = web.Application()
+    app.router.add_post("/v1/chat/completions", handler)
+    server = TestServer(app)
+    await server.start_server()
+    try:
+        results = await run_structured_qualification(
+            manager=manager, base_url=str(server.make_url("")), force=True,
+            catalog_registry=CatalogRegistry(),
+        )
+        assert [r["model"] for r in results] == ["first"]
+        assert probed == ["synthetic::first"]
+    finally:
+        await server.close()
+        tracker = global_tracker()
+        tracker._cooldowns.pop(("synthetic", "first"), None)
+        tracker._provider_default.pop("synthetic", None)
+
+
+@pytest.mark.asyncio
 async def test_auth_failed_probe_does_not_abort_structured_cycle(monkeypatch, tmp_path):
     from tusker_gateway.cooldown import clear_permanently_failed, is_permanently_failed
 

@@ -26,6 +26,7 @@ cannot be replayed as another.
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -60,8 +61,11 @@ TOKEN_TYPE_CC = "card"
 TOKEN_TYPE_KEY = "key"
 TOKEN_TYPE_TEXT = "text"
 _EMAIL_ALIAS_RE = re.compile(
-    r"(?<![A-Za-z0-9._%+-])u@((?:[a-z2-7]{1,255}\.)+)redact\.invalid"
-    r"(?![A-Za-z0-9.-])",
+    r"(?<![A-Za-z0-9._%+-])u@((?:[a-z2-7]{1,255}\.)+?)redact\.invalid",
+    # A model may append another domain label after an otherwise intact alias
+    # (for example ``u@<payload>.redact.invalid.62a.redact.invalid``). Keep
+    # this matcher usable as a prefix recognizer so the authenticated alias
+    # can still be recovered from that wrapped shape.
     re.IGNORECASE,
 )
 # Reserve the alias namespace even when an upstream model has reformatted,
@@ -195,6 +199,7 @@ class Tokenizer:
 
     key: bytes
     rules: RedactionRuleSet
+    _seen_broken_aliases: set[str] = field(default_factory=set, init=False, repr=False)
 
     def _seal(self, value: str, token_type: str) -> str:
         from cryptography.hazmat.primitives.ciphers.aead import AESSIV
@@ -246,9 +251,17 @@ class Tokenizer:
                 return prefix + "z" + core
         return self._seal(value, kind)
 
-    def _log_broken_email_alias(self, reason: str) -> None:
+    def _log_broken_email_alias(self, reason: str, value: str = "") -> None:
+        fingerprint = hashlib.sha256(
+            value.encode("utf-8", "surrogatepass")
+        ).hexdigest()[:12]
+        if fingerprint in self._seen_broken_aliases:
+            return
+        self._seen_broken_aliases.add(fingerprint)
         logging.getLogger(__name__).warning(
-            "redaction_broken_alias type=email reason=%s", reason
+            "redaction_broken_alias type=email reason=%s fingerprint=%s",
+            reason,
+            fingerprint,
         )
 
     def _open_email_alias(self, value: str) -> tuple[str | None, str | None]:
@@ -260,7 +273,11 @@ class Tokenizer:
         """
         if not _EMAIL_ALIAS_SHAPE_RE.fullmatch(value):
             return None, None
-        match = _EMAIL_ALIAS_RE.fullmatch(value)
+        # Authenticate the alias at the start of a reserved-domain value.
+        # Extra labels after its canonical suffix are model-added wrapping;
+        # the reserved namespace shape matcher above ensures we only do this
+        # inside an alias-shaped email.
+        match = _EMAIL_ALIAS_RE.match(value)
         if match is None:
             return None, "invalid_shape"
         try:
@@ -280,7 +297,7 @@ class Tokenizer:
             if value is not None:
                 return emit(value)
             if reason is not None:
-                self._log_broken_email_alias(reason)
+                self._log_broken_email_alias(reason, match.group(0))
             return match.group(0)
 
         def key_restore(match: re.Match[str]) -> str:
@@ -297,7 +314,7 @@ class Tokenizer:
         """Classify an alias-shaped email as valid, malformed, or ordinary."""
         plaintext, reason = self._open_email_alias(value)
         if reason is not None:
-            self._log_broken_email_alias(reason)
+            self._log_broken_email_alias(reason, value)
             return "malformed"
         return "valid" if plaintext is not None else "ordinary"
 

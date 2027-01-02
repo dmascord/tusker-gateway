@@ -6,9 +6,9 @@ metadata:
   labels:
     app: tusker-gateway
   annotations:
-    tusker.net.au/commit: 253bec0e95458dd2c87f165f792135e5cf74b3b6
-    tusker.net.au/image-tag: swarm-alpine-253bec0e95458dd2c87f165f792135e5cf74b3b6
-    tusker.net.au/image-digest: sha256:6171dea47f02e52fe49d85affce1f42a68aa09a4f5950217bea6f4b5e751c070
+    tusker.net.au/commit: c308f661956c67afee9cdf2bdaddf04939dd1410
+    tusker.net.au/image-tag: swarm-alpine-c308f661956c67afee9cdf2bdaddf04939dd1410
+    tusker.net.au/image-digest: sha256:611198cccb86c0513fd058b03e75ae9994b981ca13265a21529f4a777fc75617
 spec:
   # Two replicas are safe now that the Codex refresh sequence holds a
   # PostgreSQL advisory lock (see oauth_refresh_lock.py) and all state is in
@@ -38,7 +38,7 @@ spec:
       terminationGracePeriodSeconds: 90
       containers:
       - name: tusker-gateway
-        image: registry.tusker.net.au:5000/tusker-gateway@sha256:6171dea47f02e52fe49d85affce1f42a68aa09a4f5950217bea6f4b5e751c070
+        image: registry.tusker.net.au:5000/tusker-gateway@sha256:611198cccb86c0513fd058b03e75ae9994b981ca13265a21529f4a777fc75617
         imagePullPolicy: Always
         envFrom:
         - secretRef:
@@ -109,13 +109,9 @@ spec:
         # rate limits, budgets, and idempotency fail explicitly with 503.
         - name: TUSKER_STATE_DATABASE_CONNECT_TIMEOUT
           value: '2'
-        # Value routing is observable but non-disruptive until explicitly enabled.
+        # Rank eligible routes by model capability per published token cost.
         - name: TUSKER_VALUE_ROUTING
-          value: 'shadow'
-        - name: TUSKER_PROVIDER_PLANS
-          value: '{}'
-        - name: TUSKER_BUDGET_PACING_THRESHOLD
-          value: '0.8'
+          value: 'actual'
         - name: TUSKER_STATE_DEGRADED_MODE
           value: advisory
         # The response cache is disposable; keep it off the shared RWX volume
@@ -186,7 +182,7 @@ spec:
           # Both hardware routes use Ollama's OpenAI-compatible API on the LAN.
           # Ollama itself uses Apple MLX (Metal GPU) as its inference backend,
           # so no separate mlx_lm/mlx_vlm servers are needed on the Mac.
-          value: '{"local-llm":{"kind":"local","base_url":"http://10.0.0.39:11434","chat_path":"/v1/chat/completions","models_path":"/api/tags","embed_path":"/v1/embeddings","zdr_ok":true},"mlx-mac":{"kind":"local","base_url":"http://10.0.0.141:11434","chat_path":"/v1/chat/completions","models_path":"/api/tags","embed_path":"/v1/embeddings","zdr_ok":true,"model_aliases":{"qwen3.8-27b":"qwen3.8-27b:128k"}},"groq":{"kind":"bearer","base_url":"https://api.groq.com/openai","chat_path":"/v1/chat/completions","zdr_ok":true},"workers-ai":{"kind":"bearer","base_url":"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai","chat_path":"/v1/chat/completions","zdr_ok":true},"alibaba":{"kind":"bearer","base_url":"https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode","chat_path":"/v1/chat/completions","zdr_ok":false},"apim":{"kind":"api_key","base_url":"https://mcoeapim.azure-api.net/foundry/openai/v1","chat_path":"/chat/completions","auth_env":"PROVIDER_APIM_API_KEY","api_key_header":"api-key","models_path":"/models","catalog_models":["gpt-5.6-luna","gpt-6-luna"],"zdr_ok":true}}'
+          value: '{"local-llm":{"kind":"local","base_url":"http://10.0.0.39:11434","chat_path":"/v1/chat/completions","models_path":"/api/tags","embed_path":"/v1/embeddings","zdr_ok":true},"mlx-mac":{"kind":"local","base_url":"http://10.0.0.141:11434","chat_path":"/v1/chat/completions","models_path":"/api/tags","embed_path":"/v1/embeddings","zdr_ok":true,"model_aliases":{}},"groq":{"kind":"bearer","base_url":"https://api.groq.com/openai","chat_path":"/v1/chat/completions","zdr_ok":true},"workers-ai":{"kind":"bearer","base_url":"https://api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai","chat_path":"/v1/chat/completions","zdr_ok":true},"alibaba":{"kind":"bearer","base_url":"https://token-plan.ap-southeast-1.maas.aliyuncs.com/compatible-mode","chat_path":"/v1/chat/completions","zdr_ok":false},"apim":{"kind":"api_key","base_url":"https://mcoeapim.azure-api.net/foundry/openai/v1","chat_path":"/chat/completions","auth_env":"PROVIDER_APIM_API_KEY","api_key_header":"api-key","models_path":"/models","catalog_models":["gpt-5.6-luna","gpt-6-luna"],"zdr_ok":true}}'
         - name: TUSKER_AUTO_CATALOG_EXCLUDED_PROVIDERS
           value: nvidia
         # Do not poll provider catalogs that are intentionally unavailable or
@@ -375,7 +371,7 @@ spec:
         - name: TUSKER_POOL_CODE
           value: '{"models":[{"provider":"minimax","model":"MiniMax-M3","input_modalities":["text","image"]},{"provider":"minimax","model":"MiniMax-M2.7","input_modalities":["text"]},{"provider":"minimax","model":"MiniMax-M2.7-highspeed","input_modalities":["text"]},{"provider":"minimax","model":"MiniMax-M2.5","input_modalities":["text"]},{"provider":"minimax","model":"MiniMax-M2.5-highspeed","input_modalities":["text"]},{"provider":"minimax","model":"MiniMax-M2.1","input_modalities":["text"]},{"provider":"minimax","model":"MiniMax-M2.1-highspeed","input_modalities":["text"]},{"provider":"minimax","model":"MiniMax-M2","input_modalities":["text"]},{"provider":"synthetic","model":"syn:large:text","input_modalities":["text"]},{"provider":"synthetic","model":"syn:small:text","input_modalities":["text"]},{"provider":"synthetic","model":"hf:thinkingmachines/Inkling-2-Mini","input_modalities":["text","image"]},{"provider":"groq","model":"openai/gpt-oss-20b","input_modalities":["text"]},{"provider":"zai","model":"glm-4.7"},{"provider":"openai-codex","model":"gpt-5.6-luna"},{"provider":"openai-codex","model":"gpt-6-luna"},{"provider":"github-copilot","model":"gpt-5.6-luna"},{"provider":"github-copilot-enterprise","model":"gpt-5.6-luna"},{"provider":"google","model":"gemini-3.5-flash","input_modalities":["text","image"]},{"provider":"google","model":"gemini-3.1-flash-lite","input_modalities":["text","image"]},{"provider":"google","model":"gemini-3.1-flash-lite-preview","input_modalities":["text","image"]},{"provider":"alibaba","model":"deepseek-v4-flash-0731","input_modalities":["text","image"]},{"provider":"zai","model":"glm-5.3-flash"},{"provider":"alibaba","model":"deepseek-v4-pro","input_modalities":["text","image"]},{"provider":"alibaba","model":"deepseek-v4.1-flash","input_modalities":["text","image"]},{"provider":"alibaba","model":"qwen3.6-flash","input_modalities":["text","image"]},{"provider":"alibaba","model":"qwen3.7-plus","input_modalities":["text","image"]},{"provider":"alibaba","model":"qwen3.8-flash","input_modalities":["text","image"]},{"provider":"claude-code-cli","model":"sonnet","input_modalities":["text","image"]},{"provider":"opencode-cli","model":"big-pickle","input_modalities":["text"]},{"provider":"opencode-cli","model":"cat-jam-free","input_modalities":["text"]},{"provider":"opencode-cli","model":"longcat-2.5-preview-free","input_modalities":["text"]},{"provider":"opencode-cli","model":"mimo-v2.6-flash-free","input_modalities":["text"]},{"provider":"opencode-cli","model":"muse-spark-1.3-contributor-free","input_modalities":["text"]},{"provider":"opencode-cli","model":"nemotron-3.5-lightning-free","input_modalities":["text"]},{"provider":"opencode-cli","model":"space-bunny-free","input_modalities":["text"]},{"provider":"opencode-cli","model":"step-5-preview-free","input_modalities":["text"]},{"provider":"muse-code-cli","model":"muse-ember-1.1","input_modalities":["text","image"]},{"provider":"muse-code-cli","model":"muse-spark-1.3","input_modalities":["text","image"]}],"fallback_pools":["premium","swarm"],"auto_catalog":true,"auto_catalog_providers":["minimax","synthetic","zai","openai-codex","github-copilot","github-copilot-enterprise","alibaba","opencode-go","workers-ai","ollama-cloud","groq","google","cerebras","opencode-cli","kilo","commandcode"]}'
         - name: TUSKER_POOL_PRIVACY
-          value: '{"models":[{"provider":"mlx-mac","model":"qwen3.8-27b","input_modalities":["text","image"],"weight":1.0},{"provider":"mlx-mac","model":"shirdel-coder-9b-claude-fable-5:latest","input_modalities":["text","image"],"weight":1.0},{"provider":"mlx-mac","model":"inkling-2-mini:26b-a5b-nvfp4","input_modalities":["text","image"],"weight":1.0},{"provider":"synthetic","model":"hf:deepseek-ai/DeepSeek-V4.1-Flash-1017","input_modalities":["text"],"weight":0.2},{"provider":"apim","model":"gpt-5.6-luna","input_modalities":["text","image"],"weight":0.05},{"provider":"openai-codex","model":"gpt-6-luna","input_modalities":["text","image"],"weight":0.05}],"context_window":128000,"zdr":true,"auto_catalog":true,"require_tool_qualification":true,"auto_catalog_providers":["mlx-mac","openai-codex","github-copilot-enterprise","ollama-cloud","opencode-go","synthetic","commandcode"]}'
+          value: '{"models":[{"provider":"mlx-mac","model":"inkling-2-mini:26b-a5b-nvfp4","input_modalities":["text","image"],"weight":1.0},{"provider":"synthetic","model":"hf:deepseek-ai/DeepSeek-V4.1-Flash-1017","input_modalities":["text"],"weight":0.2},{"provider":"apim","model":"gpt-5.6-luna","input_modalities":["text","image"],"weight":0.05},{"provider":"openai-codex","model":"gpt-6-luna","input_modalities":["text","image"],"weight":0.05}],"context_window":128000,"zdr":true,"auto_catalog":true,"require_tool_qualification":true,"auto_catalog_providers":["mlx-mac","openai-codex","github-copilot-enterprise","ollama-cloud","opencode-go","synthetic","commandcode"]}'
         - name: TUSKER_POOL_PREMIUM
           value: '{"models":[{"provider":"github-copilot-enterprise","model":"claude-sonnet-4.6"},{"provider":"github-copilot-enterprise","model":"claude-opus-4.6"},{"provider":"openai-codex","model":"gpt-5.6-sol"},{"provider":"openai-codex","model":"gpt-5.6-terra"},{"provider":"openai-codex","model":"gpt-5.5"},{"provider":"openai-codex","model":"gpt-5.4"},{"provider":"github-copilot-enterprise","model":"gpt-5.5"},{"provider":"github-copilot-enterprise","model":"gpt-5.4"},{"provider":"opencode-go","model":"deepseek-v4-pro"},{"provider":"synthetic","model":"syn:large:text","input_modalities":["text"]},{"provider":"synthetic","model":"syn:large:vision","input_modalities":["text","image"]},{"provider":"synthetic","model":"hf:thinkingmachines/Inkling-2-Mini","input_modalities":["text","image"]},{"provider":"minimax","model":"MiniMax-M2.7-highspeed","input_modalities":["text"]},{"provider":"minimax","model":"MiniMax-M2.7","input_modalities":["text"]},{"provider":"google","model":"gemini-3-pro"},{"provider":"alibaba","model":"glm-5.2","input_modalities":["text","image"]},{"provider":"alibaba","model":"qwen3.8-max","input_modalities":["text","image"]},{"provider":"alibaba","model":"qwen3.7-max","input_modalities":["text"]},{"provider":"alibaba","model":"glm-5.3","input_modalities":["text","image"]}],"context_window":128000,"auto_catalog":true,"auto_catalog_providers":["ollama-cloud","openai-codex"],"heavyweight_only":true}'
         - name: TUSKER_POOL_SWARM
@@ -535,12 +531,6 @@ spec:
               optional: true
               name: tusker-env-vault
               key: COMMAND_CODE_API_KEY
-        - name: PROVIDER_META_API_KEY
-          valueFrom:
-            secretKeyRef:
-              optional: true
-              name: tusker-env-vault
-              key: META_AI_API_KEY
         - name: TUSKER_RATELIMIT_ENABLED
           value: 'true'
         # Per-(provider, model) circuit breaker: trips after 5 consecutive
@@ -727,6 +717,17 @@ spec:
           value: '30'
         - name: TUSKER_UPSTREAM_SOCK_READ_SECS
           value: '90'
+        # Per-attempt idle budget, aligned with the 90s socket read window
+        # above. The code default (45s) is a *total* cap for attempts that
+        # produce no chunks — non-streaming completions and silent
+        # reasoning phases — so a healthy upstream needing 45-90s to its
+        # first byte was cancelled and the request walked the failover
+        # chain, burning the whole 300s aggregate budget before failing
+        # (2026-12-29: most code-pool chats ended at the aggregate cap
+        # after serial 45s idle timeouts). The aggregate budget below
+        # still bounds the chain; per-provider overrides only extend this.
+        - name: TUSKER_PROVIDER_ATTEMPT_TIMEOUT_SECS
+          value: '90'
         # Local Ollama/MLX Mac cold model loads need up to 240s before the
         # first byte. The Kilo gateway's auto-free router can buffer its
         # non-streamed completion for tens of seconds, so it needs a longer
@@ -796,7 +797,7 @@ spec:
         # allocates KV lazily (flat ~22 GB at 256k, 802-907 tok/s prefill),
         # so the server-wide 262144 is both real and safe there.
         - name: TUSKER_CONTEXT_WINDOW_OVERRIDES_JSON
-          value: '{"apim/gpt-5.6-luna": 1050000, "mlx-mac/ornith-1.5:35b": 262144, "mlx-mac/qwen3.8-27b": 131072, "mlx-mac/shirdel-coder-9b-claude-fable-5": 262144, "mlx-mac/inkling-2-mini": 262144, "local-llm/qwopus-9b-coder-mtp": 8192}'
+          value: '{"apim/gpt-5.6-luna": 1050000, "mlx-mac/inkling-2-mini": 262144, "local-llm/qwopus-9b-coder-mtp": 8192}'
         # Prompt-token estimate widening, per provider or provider/model.
         # The chars/token estimator divides by a flat 3.2, which measured
         # 18% low on Inkling code and 28% low on Inkling JSON against the
