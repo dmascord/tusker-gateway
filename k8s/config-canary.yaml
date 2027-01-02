@@ -313,12 +313,6 @@ items:
                 optional: true
                 name: tusker-env-vault
                 key: COMMAND_CODE_API_KEY
-          - name: PROVIDER_META_API_KEY
-            valueFrom:
-              secretKeyRef:
-                optional: true
-                name: tusker-env-vault
-                key: META_AI_API_KEY
           - name: CF_ACCOUNT_ID
             valueFrom:
               secretKeyRef:

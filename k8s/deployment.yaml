@@ -531,12 +531,6 @@ spec:
               optional: true
               name: tusker-env-vault
               key: COMMAND_CODE_API_KEY
-        - name: PROVIDER_META_API_KEY
-          valueFrom:
-            secretKeyRef:
-              optional: true
-              name: tusker-env-vault
-              key: META_AI_API_KEY
         - name: TUSKER_RATELIMIT_ENABLED
           value: 'true'
         # Per-(provider, model) circuit breaker: trips after 5 consecutive
