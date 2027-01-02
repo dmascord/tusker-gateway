@@ -815,7 +815,11 @@ async def probe_model(
                 text_parts=text_parts,
                 finish_reason=finish_reason,
             )
-        if result["status"] == "passed" or tool_choice_mode == "auto":
+        # An inline gateway error is an availability result, not evidence that
+        # required tool choice was rejected. Do not consume a one-shot mock or
+        # issue a second upstream request after the gateway has already given a
+        # definitive transient error frame.
+        if result["status"] == "passed" or stream_errors or tool_choice_mode == "auto":
             return result
         logger.debug(
             "tool probe required did not pass for %s/%s (%s); retrying with auto",

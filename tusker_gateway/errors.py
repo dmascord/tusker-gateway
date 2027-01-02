@@ -491,7 +491,13 @@ class ToolCallContractError(ProviderError):
 class UnusableToolResponseError(ProviderError):
     """An upstream model produced no client-visible answer for a tool turn."""
 
-    def __init__(self, *, reason: str, reasoning_chars: int = 0) -> None:
+    def __init__(
+        self,
+        *,
+        reason: str,
+        reasoning_chars: int = 0,
+        empty_response: bool = False,
+    ) -> None:
         super().__init__(
             "Provider returned no usable assistant response",
             code="unusable_tool_response",
@@ -502,6 +508,10 @@ class UnusableToolResponseError(ProviderError):
         )
         self.reason = reason
         self.reasoning_chars = max(0, reasoning_chars)
+        # True when the turn carried neither reasoning nor visible content, so
+        # the upstream produced nothing at all. That is route-level evidence and
+        # may be quarantined; a reasoning-only turn is not.
+        self.empty_response = empty_response
 
 
 class RateLimitError(GatewayError):
