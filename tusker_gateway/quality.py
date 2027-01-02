@@ -52,13 +52,24 @@ class QualityDB:
         self._revision_key = (self._db.target, "model_quality")
         self._rank_cache: dict[
             frozenset[tuple[str, str]],
-            tuple[int, float, dict[tuple[str, str], float], dict[tuple[str, str], int], float],
+            tuple[
+                int,
+                float,
+                dict[tuple[str, str], float],
+                dict[tuple[str, str], int],
+                float,
+                dict[tuple[str, str], float],
+            ],
         ] = {}
 
     def _read_scores(
         self, pairs: list[tuple[str, str]]
-    ) -> tuple[dict[tuple[str, str], float], dict[tuple[str, str], int]]:
-        """Read quality rows and recent failures for the given pairs.
+    ) -> tuple[
+        dict[tuple[str, str], float],
+        dict[tuple[str, str], int],
+        dict[tuple[str, str], float],
+    ]:
+        """Read quality rows, recent failures, and window latencies.
 
         A CTE of candidate pairs joined against the tables lets the planner
         use the composite primary key. An OR-chain of per-candidate
@@ -66,9 +77,14 @@ class QualityDB:
         sequential scan as the pool grows. The pair list is chunked because
         each pair binds two parameters and the backend caps the parameters
         in one statement.
+
+        Latencies average the newest QUALITY_WINDOW events per pair — the
+        same window the score recompute uses — so value routing's speed
+        term ranks routes on current evidence, not all-time history.
         """
         scores: dict[tuple[str, str], float] = {}
         recent_failures: dict[tuple[str, str], int] = {}
+        latencies: dict[tuple[str, str], float] = {}
         cutoff = time.time() - QUALITY_RECENT_FAILURE_WINDOW_SECS
         with self._db.connection() as conn:
             for chunk in chunked_pairs(pairs):
@@ -104,7 +120,28 @@ class QualityDB:
                         if row is not None
                     }
                 )
-        return scores, recent_failures
+                latency_rows = conn.execute(
+                    "WITH pairs(provider, model) AS (VALUES " + placeholders + "), "
+                    "windowed AS ("
+                    "SELECT e.provider, e.model, e.latency_ms, "
+                    "ROW_NUMBER() OVER ("
+                    "PARTITION BY e.provider, e.model ORDER BY e.id DESC"
+                    ") AS rn "
+                    "FROM model_events e "
+                    "JOIN pairs p ON e.provider = p.provider AND e.model = p.model"
+                    ") "
+                    "SELECT provider, model, AVG(latency_ms) FROM windowed "
+                    "WHERE rn <= ? GROUP BY provider, model",
+                    [*pair_params, QUALITY_WINDOW],
+                ).fetchall()
+                latencies.update(
+                    {
+                        (str(row[0]), str(row[1])): float(row[2])
+                        for row in latency_rows
+                        if row is not None and row[2] is not None
+                    }
+                )
+        return scores, recent_failures, latencies
 
     def _ensure_db(self) -> None:
         if not self._db.is_postgres:
@@ -370,6 +407,75 @@ class QualityDB:
     _RANK_CACHE_TTL_SECS = 5.0
     _RANK_CACHE_MAX_ENTRIES = 8
 
+    def _read_scores_cached(
+        self, pairs: list[tuple[str, str]]
+    ) -> tuple[
+        dict[tuple[str, str], float],
+        dict[tuple[str, str], int],
+        dict[tuple[str, str], float],
+    ]:
+        """Return (scores, recent failures, latencies) through the rank cache."""
+        pairs = list(dict.fromkeys(pairs))
+        now = time.monotonic()
+        wall_now = time.time()
+        revision = state_revision(*self._revision_key)
+        cache_key = frozenset(pairs)
+        cached = self._rank_cache.get(cache_key)
+        if cached is None:
+            # Failover selection removes candidates after each failed route,
+            # so an exact-key cache always misses on attempt 2+. Reuse the
+            # smallest cached superset instead of re-reading quality rows and
+            # recent failures for every smaller candidate set: the per-pair
+            # values are identical regardless of which other candidates are
+            # being ranked this round.
+            candidates_keys = [
+                key for key in self._rank_cache
+                if cache_key <= key
+            ]
+            if candidates_keys:
+                cached = self._rank_cache[min(candidates_keys, key=len)]
+        if cached is not None and cached[0] == revision:
+            cached_at, window_end = cached[1], cached[4]
+            # The recent-failure penalty ages out on the wall clock, so a
+            # cached read is only valid while no failure can have left the
+            # window in between.
+            if (
+                now - cached_at < self._RANK_CACHE_TTL_SECS
+                and wall_now - window_end < QUALITY_RECENT_FAILURE_WINDOW_SECS
+            ):
+                return cached[2], cached[3], cached[5]
+        raw_scores, recent_failures, latencies = self._read_scores(pairs)
+        if len(self._rank_cache) >= self._RANK_CACHE_MAX_ENTRIES:
+            oldest = min(self._rank_cache, key=lambda key: self._rank_cache[key][1])
+            self._rank_cache.pop(oldest, None)
+        self._rank_cache[cache_key] = (
+            revision,
+            now,
+            raw_scores,
+            recent_failures,
+            wall_now,
+            latencies,
+        )
+        return raw_scores, recent_failures, latencies
+
+    def avg_latencies(
+        self, pairs: list[tuple[str, str]]
+    ) -> dict[tuple[str, str], float]:
+        """Average latency (ms) over the newest QUALITY_WINDOW events.
+
+        Pairs with no recorded events are absent from the result; callers
+        treat absence as unknown evidence (the neutral speed term), which
+        is distinct from a measured slow route.
+        """
+        if not pairs:
+            return {}
+        _scores, _failures, latencies = self._read_scores_cached(pairs)
+        return {
+            pair: latencies[pair]
+            for pair in dict.fromkeys(pairs)
+            if pair in latencies
+        }
+
     def rank(
         self,
         candidates: list[tuple[str, str]],
@@ -392,48 +498,7 @@ class QualityDB:
         if not candidates:
             return []
         pairs = list(dict.fromkeys(candidates))
-        now = time.monotonic()
-        wall_now = time.time()
-        revision = state_revision(*self._revision_key)
-        cache_key = frozenset(pairs)
-        cached = self._rank_cache.get(cache_key)
-        if cached is None:
-            # Failover selection removes candidates after each failed route,
-            # so an exact-key cache always misses on attempt 2+. Reuse the
-            # smallest cached superset instead of re-reading quality rows and
-            # recent failures for every smaller candidate set: the per-pair
-            # values are identical regardless of which other candidates are
-            # being ranked this round.
-            candidates_keys = [
-                key for key in self._rank_cache
-                if cache_key <= key
-            ]
-            if candidates_keys:
-                cached = self._rank_cache[min(candidates_keys, key=len)]
-        raw_scores: dict[tuple[str, str], float] | None = None
-        recent_failures: dict[tuple[str, str], int] = {}
-        if cached is not None and cached[0] == revision:
-            cached_at, window_end = cached[1], cached[4]
-            # The recent-failure penalty ages out on the wall clock, so a
-            # cached read is only valid while no failure can have left the
-            # window in between.
-            if (
-                now - cached_at < self._RANK_CACHE_TTL_SECS
-                and wall_now - window_end < QUALITY_RECENT_FAILURE_WINDOW_SECS
-            ):
-                raw_scores, recent_failures = cached[2], cached[3]
-        if raw_scores is None:
-            raw_scores, recent_failures = self._read_scores(pairs)
-            if len(self._rank_cache) >= self._RANK_CACHE_MAX_ENTRIES:
-                oldest = min(self._rank_cache, key=lambda key: self._rank_cache[key][1])
-                self._rank_cache.pop(oldest, None)
-            self._rank_cache[cache_key] = (
-                revision,
-                now,
-                raw_scores,
-                recent_failures,
-                wall_now,
-            )
+        raw_scores, recent_failures, _latencies = self._read_scores_cached(pairs)
 
         scores = dict(raw_scores)
         known_scores = [scores[pair] for pair in candidates if pair in scores]

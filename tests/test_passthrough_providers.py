@@ -1299,6 +1299,72 @@ async def test_parse_codex_sse_recovers_text_from_terminal_output_items():
 
 
 @pytest.mark.asyncio
+async def test_parse_codex_sse_recovers_tool_call_from_incomplete_response():
+    """Incomplete Responses can still contain an actionable tool call.
+
+    Reasoning models may hit an output limit after deciding on a tool call;
+    the parser must not discard the terminal output items, or the gateway
+    misclassifies the turn as reasoning-only/empty.
+    """
+    client = PassthroughClient.__new__(PassthroughClient)
+    events = [{
+        "type": "response.incomplete",
+        "response": {
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [{
+                "type": "function_call",
+                "id": "fc_1",
+                "call_id": "call_1",
+                "name": "bash",
+                "arguments": '{"command":"ls"}',
+            }],
+            "usage": {"input_tokens": 10, "output_tokens": 20},
+        },
+    }]
+    response = MagicMock()
+    response.content = _AsyncChunks(
+        [f"data: {json.dumps(event)}\n\n".encode() for event in events]
+    )
+
+    result = await client._parse_codex_sse_async(response)
+
+    message = result["choices"][0]["message"]
+    assert message["tool_calls"] == [{
+        "id": "call_1",
+        "type": "function",
+        "function": {"name": "bash", "arguments": '{"command":"ls"}'},
+    }]
+    assert result["usage"] == {"input_tokens": 10, "output_tokens": 20}
+
+
+@pytest.mark.asyncio
+async def test_parse_codex_sse_recovers_message_from_incomplete_response():
+    """Incomplete Responses may carry a final message in output items."""
+    client = PassthroughClient.__new__(PassthroughClient)
+    events = [{
+        "type": "response.incomplete",
+        "response": {
+            "status": "incomplete",
+            "incomplete_details": {"reason": "max_output_tokens"},
+            "output": [{
+                "type": "message",
+                "content": [{"type": "output_text", "text": "partial but useful"}],
+            }],
+            "usage": {"input_tokens": 3, "output_tokens": 4},
+        },
+    }]
+    response = MagicMock()
+    response.content = _AsyncChunks(
+        [f"data: {json.dumps(event)}\n\n".encode() for event in events]
+    )
+
+    result = await client._parse_codex_sse_async(response)
+
+    assert result["choices"][0]["message"]["content"] == "partial but useful"
+
+
+@pytest.mark.asyncio
 async def test_chat_codex_preserves_tool_turns_in_responses_input():
     """A Responses request must include prior calls and their tool outputs."""
     from tusker_gateway.passthrough import CodexTokenRotator, PassthroughClient

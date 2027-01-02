@@ -104,6 +104,9 @@ MODEL_SCOPED_COOLDOWN_PROVIDERS = frozenset({
                     # Command Code's free routes (Muse Ember 1.1, Beam,
                     # Flint, Glyph Cluster, Crux Alpha), which carry
                     # independent per-model quotas.
+    "kilo",         # aggregator: model/upstream failures and quotas are
+                    # route-specific; one broken or exhausted free route must
+                    # not quarantine unrelated Kilo models.
 })
 # Bodies that indicate a long-lived quota / usage-limit window (hours or
 # days), not a transient rate-limit blip. Backing off 60s for these would

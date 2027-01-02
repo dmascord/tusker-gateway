@@ -28,7 +28,7 @@ spec:
   storageClassName: longhorn
   resources:
     requests:
-      storage: 10Gi
+      storage: 30Gi
 ---
 apiVersion: batch/v1
 kind: CronJob

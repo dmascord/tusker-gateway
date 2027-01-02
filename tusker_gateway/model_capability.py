@@ -39,7 +39,7 @@ from tusker_gateway.storage import (
 )
 
 
-MODEL_CAPABILITY_PROBE_VERSION = "model-capability-v2"
+MODEL_CAPABILITY_PROBE_VERSION = "model-capability-v3"
 # A privacy qualification is separate from ordinary capability evidence: it
 # proves that the concrete route answered through the privacy pool, whose
 # provider-specific request policy (for example Command Code's x-cmd-zdr)
@@ -283,6 +283,7 @@ class ModelCapabilityDB:
             if (
                 existing_row is not None
                 and str(existing_row[3]) in {"passed", "unsupported"}
+                and str(existing_row[5]) == result.probe_version
                 and result.status in {"advertised", "discovered"}
             ):
                 return self._from_row(existing_row)

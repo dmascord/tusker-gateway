@@ -273,6 +273,21 @@ def test_fitting_or_undeclared_routes_are_untouched(windows):
     assert body["max_tokens"] == 900000 and budget.window is None
 
 
+def test_opencode_cli_has_a_conservative_builtin_context_window():
+    """The CLI free-model catalog has no context metadata.
+
+    Leaving opencode-cli undeclared let a 555K-token request bypass the
+    context filter and land on a free CLI model as ``window=undeclared``.
+    """
+    assert declared_context_window("opencode-cli", "iceman-free") == 128_000
+    body, budget = fit_output_budget(
+        {"max_tokens": 200_000}, "opencode-cli", "iceman-free", 20_000
+    )
+    assert budget.window == 128_000
+    assert budget.clamped is True
+    assert body["max_tokens"] == 128_000 - 20_000 - 256
+
+
 def test_builtin_defaults_clamp_oversized_cloud_prompts(windows):
     # Regression: 166k-token prompts were forwarded undeclared/clamped=False,
     # letting upstreams silently truncate earlier context.
@@ -395,7 +410,13 @@ def test_context_overflow_error_uses_omp_recovery_trigger():
     assert "128000 tokens" in payload["error"]["message"]
 
 
-def test_output_budget_exhaustion_is_not_quarantined(monkeypatch):
+def test_reasoning_only_and_output_budget_exhaustion_are_not_quarantined(monkeypatch):
+    """Reasoning-only / budget exhaustion should fail over but not quarantine.
+
+    Reasoning models may spend a turn thinking without producing a tool call;
+    quarantining the route penalizes them for reasoning. Failover is handled
+    by the caller raising the UnusableToolResponseError.
+    """
     from tusker_gateway import endpoints
 
     calls = []
@@ -411,7 +432,7 @@ def test_output_budget_exhaustion_is_not_quarantined(monkeypatch):
 
     empty = UnusableToolResponseError(reason="reasoning_only_or_empty")
     endpoints._quarantine_tool_response_failure({}, "mlx-mac", "ornith-1.5:35b", empty)
-    assert calls
+    assert calls == []
 
 
 def test_output_budget_message_does_not_claim_quarantine():

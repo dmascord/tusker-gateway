@@ -2016,7 +2016,10 @@ async def _normalize_stream(
             )
             content_changed = isinstance(raw_content, str) and cleaned_content != raw_content
             if auxiliary_changed or content_changed:
-                logger.info(
+                # Per-chunk in the worst case (providers that emit markup
+                # in nearly every chunk): debug, not info, or one long
+                # tool turn floods the INFO log with thousands of lines.
+                logger.debug(
                     "assistant tool markup sanitized stream=true provider=%s model=%s request_id=%s marker_types=%s raw_chars=%d cleaned_chars=%d native_calls=%d fields=%s",
                     provider or "unknown",
                     model or "unknown",
@@ -2207,7 +2210,7 @@ async def _normalize_stream(
                 and diagnostics_signature != last_tool_diagnostics_signature
             ):
                 last_tool_diagnostics_signature = diagnostics_signature
-                logger.info(
+                logger.debug(
                     "tool diagnostics stream provider=%s model=%s request_id=%s marker_types=%s raw_chars=%d cleaned_chars=%d native_calls=%d text_calls=%d fields=%s",
                     provider or "unknown",
                     model or "unknown",
@@ -4851,11 +4854,17 @@ def _quarantine_tool_response_failure(
         ),
     ):
         return
-    if getattr(exc, "reason", None) == "output_budget_exhausted":
+    reason = getattr(exc, "reason", None)
+    # Reasoning-only / output-budget exhaustion means the model thought but did
+    # not produce an actionable tool response. Failover is still triggered by
+    # the exception; quarantining the route would penalize reasoning models for
+    # thinking before acting (and the budget case is a request property).
+    if reason in {"output_budget_exhausted", "reasoning_only_or_empty"}:
         logger.warning(
-            "tool response not quarantined provider=%s model=%s reason=output_budget_exhausted",
+            "tool response not quarantined provider=%s model=%s reason=%s",
             provider,
             model,
+            reason,
         )
         return
     seconds = _tool_response_failure_cooldown_secs()
@@ -5628,20 +5637,6 @@ def _protocol_attempt_diagnostics(
 
 
 
-def _allows_qualification_breaker_probe(request: web.Request | None) -> bool:
-    """Allow maintenance probes to test an OPEN route once.
-
-    Qualification runs inside the gateway pod and marks its requests with a
-    private header. Restricting the override to loopback prevents an
-    authenticated external client from using that header to bypass a route's
-    circuit breaker.
-    """
-    headers = getattr(request, "headers", None) if request is not None else None
-    if not headers or not headers.get("X-Tusker-Tool-Qualification"):
-        return False
-    return getattr(request, "remote", None) in {"127.0.0.1", "::1"}
-
-
 _QUALIFICATION_PROBE_HEADERS = (
     "X-Tusker-Tool-Qualification",
     "X-Tusker-Modality-Qualification",
@@ -5664,6 +5659,17 @@ def _is_loopback_qualification_probe(request: web.Request | None) -> bool:
     if not any(headers.get(name) for name in _QUALIFICATION_PROBE_HEADERS):
         return False
     return getattr(request, "remote", None) in {"127.0.0.1", "::1"}
+
+
+def _allows_qualification_breaker_probe(request: web.Request | None) -> bool:
+    """Allow maintenance probes to test an OPEN route once.
+
+    Qualification runs inside the gateway pod and marks its requests with a
+    private header. Restricting the override to loopback prevents an
+    authenticated external client from using that header to bypass a route's
+    circuit breaker.
+    """
+    return _is_loopback_qualification_probe(request)
 
 
 async def _call_with_pool_fallback(
@@ -5748,12 +5754,23 @@ async def _call_with_pool_fallback(
             )
 
         # Explicit provider/model routes bypass pool selection, so enforce
-        # the same cooldown gate here before dispatching upstream. Maintenance
-        # probes remain an explicit recovery check and are handled by their
-        # own qualification filters.
+        # the same cooldown/permanent-failure gates here before dispatching
+        # upstream. Maintenance probes remain an explicit recovery check and
+        # are handled by their own qualification filters.
         if not _is_loopback_qualification_probe(request):
-            from tusker_gateway.cooldown import cooldown_gate_error
+            from tusker_gateway.cooldown import cooldown_gate_error, is_permanently_failed
 
+            if is_permanently_failed(provider, model):
+                if request is not None:
+                    set_access_log_context(
+                        request,
+                        failure_class="permanent_failure",
+                        error_detail=f"{provider}/{model} is permanently unavailable",
+                    )
+                raise BadRequestError(
+                    f"provider route {provider}/{model} is permanently unavailable",
+                    code="provider_route_unavailable",
+                )
             cooldown_error = cooldown_gate_error(provider, model)
             if cooldown_error is not None:
                 if request is not None:
@@ -6515,6 +6532,17 @@ async def _call_with_pool_fallback(
             # budget before healthy providers further down are reached.
             attempts -= 1
             excluded.add(selected)
+            # For providers with provider-wide limits, a 429 means sibling
+            # models are likely to fail the same way. Exclude them for this
+            # request so failover doesn't thrash (seen as 21+ 429s across
+            # ollama-cloud/alibaba siblings in one request).
+            from tusker_gateway.cooldown import MODEL_SCOPED_COOLDOWN_PROVIDERS
+            if provider.lower().replace("_", "-") not in MODEL_SCOPED_COOLDOWN_PROVIDERS:
+                pm = request.app.get("pool_manager") if request is not None else None
+                if pm is not None:
+                    for spec in pm.models.get(active_pool or pool_name or "", []):
+                        if spec.provider == provider:
+                            excluded.add((spec.provider, spec.model))
             if request is not None:
                 set_access_log_context(
                     request,
@@ -7795,17 +7823,46 @@ _DIRECT_CLI_INPUT_MODALITIES = {
 
 
 def _direct_route_supports_modalities(
-    provider: str, model: str, body: dict[str, Any]
+    provider: str,
+    model: str,
+    body: dict[str, Any],
+    *,
+    capability_db: Any | None = None,
+    allow_unprobed: bool = False,
 ) -> bool:
     required = _required_input_modalities(body.get("messages"))
     if not required:
         return True
-    normalized_provider = provider.strip().lower()
+    normalized_provider = provider.strip().lower().replace("_", "-")
     key = (normalized_provider, model.strip().lower())
     if key in _DIRECT_TEXT_ONLY_IMAGE_MODELS:
         return False
     supported = _DIRECT_CLI_INPUT_MODALITIES.get(normalized_provider)
-    return supported is None or required <= supported
+    if supported is not None and not required <= supported:
+        return False
+    if (
+        normalized_provider == "opencode-cli"
+        and "image" in required
+        and not allow_unprobed
+    ):
+        # The CLI's model list carries no modality metadata; passing a file
+        # with ``run --file`` to a text-only free model merely yields an HTTP
+        # 200 refusal. Require current explicit probe evidence for direct
+        # routes too. Loopback qualification probes are exempt so the
+        # modality runner can establish that evidence in the first place.
+        record = (
+            capability_db.get(normalized_provider, model.strip(), "input_image")
+            if capability_db is not None
+            else None
+        )
+        if (
+            record is None
+            or getattr(record, "status", None) != "passed"
+            or getattr(record, "probe_version", None)
+            != MODEL_CAPABILITY_PROBE_VERSION
+        ):
+            return False
+    return True
 
 
 def _route_target(
@@ -7855,7 +7912,16 @@ def _route_target(
                 f"model is not trusted for high-impact tools: {route.provider}/{route.model}",
                 code="high_impact_model_not_trusted",
             )
-        if not _direct_route_supports_modalities(route.provider, route.model, body):
+        capability_db = (
+            request.app.get("model_capabilities") if request is not None else None
+        )
+        if not _direct_route_supports_modalities(
+            route.provider,
+            route.model,
+            body,
+            capability_db=capability_db,
+            allow_unprobed=_is_loopback_qualification_probe(request),
+        ):
             raise BadRequestError(
                 f"model route does not support requested input modalities: {route.provider}/{route.model}",
                 code="unsupported_input_modality",

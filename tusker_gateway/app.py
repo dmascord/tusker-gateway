@@ -418,6 +418,16 @@ def create_app() -> web.Application:
                 app["catalog_registry"] = registry
                 if pool_manager is not None:
                     pool_manager.catalog_registry = registry
+                    # PoolManager built its value cost model before the
+                    # registry existed; bind it now or pricing (and with
+                    # it the value term and pacing) stays inert forever.
+                    bind_registry = getattr(
+                        getattr(pool_manager, "_value_cost_model", None),
+                        "bind_registry",
+                        None,
+                    )
+                    if callable(bind_registry):
+                        bind_registry(registry)
                 startup_timeout_secs = float(
                     os.environ.get("TUSKER_CATALOG_STARTUP_TIMEOUT_SECS", "10")
                 )

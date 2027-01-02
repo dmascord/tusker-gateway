@@ -488,8 +488,17 @@ async def run_structured_qualification(
             )
         semaphore = asyncio.Semaphore(max(1, max_concurrency))
 
-        async def one(pair: tuple[str, str]) -> dict[str, Any]:
+        async def one(pair: tuple[str, str]) -> dict[str, Any] | None:
             async with semaphore:
+                # Re-check quarantine per probe: the batch snapshot was
+                # taken before the loop started, and an early probe's
+                # 429 may have cooled the whole provider since. Loopback
+                # probes bypass the gateway cooldown gate, so without
+                # this the loop keeps dispatching into a known outage.
+                if not ignore_cooldowns and _route_is_quarantined(
+                    pair[0], pair[1], cooldown_store
+                ):
+                    return None
                 result = await probe_model(
                     session,
                     base_url=base_url,
@@ -503,7 +512,8 @@ async def run_structured_qualification(
                     _record_durable_auth_failure(pair[0], pair[1], cooldown_store)
                 return result
 
-        return await asyncio.gather(*(one(pair) for pair in pairs))
+        gathered = await asyncio.gather(*(one(pair) for pair in pairs))
+        return [result for result in gathered if result is not None]
 
 
 def _print_results(results: list[dict[str, Any]], *, pool_name: str) -> None:
