@@ -1661,24 +1661,27 @@ def test_cooldown_parsing_absolute_reset_dates():
     from tusker_gateway.cooldown import _seconds_until_absolute_reset
 
     now = _time.time()
-    reset_epoch = calendar.timegm(_time.strptime("2026-10-10 16:00:00", "%Y-%m-%d %H:%M:%S"))
+    future = _time.gmtime(now + 10 * 86400)
+    reset_epoch = float(calendar.timegm(future))
     expected = max(60.0, reset_epoch - now)
+    compact_date = _time.strftime("%m-%d %H:%M:%S UTC", future)
+    iso_date = _time.strftime("%Y-%m-%dT%H:%M:%SZ", future)
 
     # Production Alibaba body: compact date + named timezone.
     alibaba = (
         '{"error":{"message":"Your token-plan 1-month quota has been exhausted. '
-        'The quota will reset at 10-10 16:00:00 UTC.","type":"insufficient_quota",'
+        f'The quota will reset at {compact_date}.","type":"insufficient_quota",'
         '"code":"insufficient_quota"}}'
     )
     got = _cooldown_seconds_for_429({"body": alibaba, "headers": {}})
     assert abs(got - expected) < 5, got
 
     # ISO full date with Z suffix.
-    iso = "quota exceeded, resets 2026-10-10T16:00:00Z"
+    iso = f"quota exceeded, resets {iso_date}"
     assert abs(_seconds_until_absolute_reset(iso, now=now) - expected) < 5
 
     # Full date with explicit UTC name.
-    assert abs(_seconds_until_absolute_reset("resets at 2026-10-10 16:00 UTC", now=now) - expected) < 5
+    assert abs(_seconds_until_absolute_reset(f"resets at {iso_date[:-1]} UTC", now=now) - expected) < 5
 
     # A stated reset date outranks a short Retry-After header (Alibaba caps
     # its header at 3600s even for multi-day quota windows).
@@ -1694,7 +1697,9 @@ def test_cooldown_parsing_absolute_reset_dates():
     ) == 10
 
     # Numeric timezone offset: 15:00 at -0100 == 16:00 UTC.
-    got_offset = _seconds_until_absolute_reset("resets at 2026-10-10 15:00 -0100", now=now)
+    offset_time = _time.gmtime(reset_epoch - 3600)
+    offset_iso = _time.strftime("%Y-%m-%d %H:%M:%S -0100", offset_time)
+    got_offset = _seconds_until_absolute_reset(f"resets at {offset_iso}", now=now)
     assert abs(got_offset - expected) < 5, got_offset
 
     # Stated date already in the past → short floor, never negative/huge.
@@ -1705,7 +1710,7 @@ def test_cooldown_parsing_absolute_reset_dates():
 
     # A reset date outranks the fixed quota default.
     assert abs(_cooldown_seconds_for_429(
-        {"body": "Your quota has been exhausted. The quota will reset at 10-10 16:00:00 UTC.", "headers": {}},
+        {"body": f"Your quota has been exhausted. The quota will reset at {compact_date}.", "headers": {}},
     ) - expected) < 5
 
     # The plain quota default is unchanged when no date is stated.

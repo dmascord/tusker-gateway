@@ -1546,6 +1546,15 @@ async def _normalize_stream(
         return RequiredToolCallError()
 
     def unusable_tool_error(reason: str) -> UnusableToolResponseError:
+        # A turn with neither reasoning nor visible content is an actually
+        # empty response: route-level evidence that may be quarantined after
+        # pre-visible failover. A reasoning-only turn is request-scoped.
+        empty_response = (
+            reason == "reasoning_only_or_empty"
+            and emitted_finish_reason != "length"
+            and reasoning_chars == 0
+            and stream_diag["content_chars"] == 0
+        )
         if reason == "reasoning_only_or_empty" and emitted_finish_reason == "length":
             # The route ran out of room (prompt filled the window or
             # max_tokens was tiny) before answering; that is a property of
@@ -1581,6 +1590,7 @@ async def _normalize_stream(
         return UnusableToolResponseError(
             reason=reason,
             reasoning_chars=reasoning_chars,
+            empty_response=empty_response,
         )
 
     tool_markup_seen: set[str] = set()
@@ -4894,11 +4904,12 @@ def _quarantine_tool_response_failure(
     ):
         return
     reason = getattr(exc, "reason", None)
-    # Reasoning-only / output-budget exhaustion means the model thought but did
-    # not produce an actionable tool response. Failover is still triggered by
-    # the exception; quarantining the route would penalize reasoning models for
-    # thinking before acting (and the budget case is a request property).
-    if reason in {"output_budget_exhausted", "reasoning_only_or_empty"}:
+    # Reasoning-only and output-budget exhaustion are request-specific; neither
+    # is evidence that the route is permanently bad. Failover remains enabled,
+    # but the route stays eligible for a later request.
+    if reason in {"output_budget_exhausted", "reasoning_only_or_empty"} and not getattr(
+        exc, "empty_response", False
+    ):
         logger.warning(
             "tool response not quarantined provider=%s model=%s reason=%s",
             provider,
@@ -5348,7 +5359,15 @@ def _stream_failure_can_fail_over(exc: BaseException) -> bool:
     candidate can still be tried while only role/SSE metadata has reached the
     client.
     """
-    if isinstance(exc, (ProviderStreamLoopError, MalformedToolCallError, UnusableToolResponseError)):
+    if isinstance(
+        exc,
+        (
+            ProviderEmptyStreamError,
+            ProviderStreamLoopError,
+            MalformedToolCallError,
+            UnusableToolResponseError,
+        ),
+    ):
         return True
     if str(getattr(exc, "code", "") or "") in _STREAM_RECOVERY_CODES:
         return True
