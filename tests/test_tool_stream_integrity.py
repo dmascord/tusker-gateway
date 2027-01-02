@@ -18,6 +18,27 @@ from unittest.mock import patch
 import pytest
 
 from .conftest import HEADERS_AUTH
+from tusker_gateway.endpoints import _tool_history_pairing_signature
+
+
+def test_tool_history_pairing_signature_reports_missing_and_orphan_results():
+    messages = [
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "call_done", "function": {"name": "bash", "arguments": "{}"}},
+                {"id": "call_missing", "function": {"name": "bash", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "call_done", "content": "ok"},
+        {"role": "tool", "tool_call_id": "call_orphan", "content": "orphan"},
+    ]
+
+    assert _tool_history_pairing_signature(messages) == (
+        "calls=2 results=2 paired=1 missing_results=1 orphan_results=1 "
+        "duplicate_calls=0 duplicate_results=0"
+    )
 
 
 def _sse(payload: dict) -> bytes:

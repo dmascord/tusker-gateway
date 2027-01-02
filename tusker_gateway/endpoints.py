@@ -3547,6 +3547,45 @@ def _tool_history_integrity_signature(messages: Any) -> str:
     return ",".join(signature) or "none"
 
 
+def _tool_history_pairing_signature(messages: Any) -> str:
+    """Report tool-call/result pairing without logging tool payloads.
+
+    Payload-free summary for INFO logs: counts of calls, results, paired IDs,
+    calls with no result, results with no call, and duplicate IDs. It never
+    includes argument or result content.
+    """
+    if not isinstance(messages, list):
+        return "none"
+    calls: list[str] = []
+    results: list[str] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        if message.get("role") == "assistant":
+            raw_calls = message.get("tool_calls")
+            if isinstance(raw_calls, list):
+                for call in raw_calls:
+                    if not isinstance(call, dict):
+                        continue
+                    call_id = call.get("id") or call.get("call_id")
+                    if isinstance(call_id, str) and call_id.strip():
+                        calls.append(call_id.strip())
+        elif message.get("role") == "tool":
+            call_id = message.get("tool_call_id") or message.get("call_id")
+            if isinstance(call_id, str) and call_id.strip():
+                results.append(call_id.strip())
+    call_set = set(calls)
+    result_set = set(results)
+    return (
+        f"calls={len(calls)} results={len(results)} "
+        f"paired={len(call_set & result_set)} "
+        f"missing_results={len(call_set - result_set)} "
+        f"orphan_results={len(result_set - call_set)} "
+        f"duplicate_calls={len(calls) - len(call_set)} "
+        f"duplicate_results={len(results) - len(result_set)}"
+    )
+
+
 def _is_native_question_arguments(arguments: Any) -> bool:
     """Recognize the OMP built-in ``ask`` payload independent of its schema."""
     if not isinstance(arguments, dict) or not isinstance(arguments.get("questions"), list):
@@ -8264,9 +8303,10 @@ async def chat_completions_handler(request: web.Request) -> web.Response | web.S
                 )
                 if history_signature != "none":
                     logger.info(
-                        "tool history integrity rid=%s items=%s",
+                        "tool history integrity rid=%s items=%s pairing=%s",
                         request_id,
                         history_signature,
+                        _tool_history_pairing_signature(body.get("messages")),
                     )
             pool_name = _pool_name(body) or "passthrough"
             conversation_id = _request_conversation_id(request, body, api_key)
