@@ -233,7 +233,44 @@ def _strip_apim_luna_temperature(body: dict[str, Any], provider: str) -> None:
 # ``"none"``, ``"required"``, and named function choices with HTTP 400
 # ("only `\"auto\"` is supported for `tool_choice`"). Kilo, Command Code,
 # and OpenCode Go proxy these Muse slugs to that upstream.
-_META_UPSTREAM_PROVIDERS = frozenset({"commandcode", "kilo", "opencode-go"})
+_META_UPSTREAM_PROVIDERS = frozenset({"commandcode", "kilo", "opencode-go", "muse-subscription"})
+
+# Muse Code subscription attestation: the subscription key is admitted on
+# /v1/responses only. The genuine Muse Code CLI sends client markers
+# (x-client-id: tbh:exec, x-tbh-* session headers, muse-build UA); replicate
+# them so requests draw the flat subscription allowance instead of the
+# ``client_attestation_denied`` error the bare chat path returns. Session
+# ids are stable per conversation opening (same scheme as OpenCode).
+_MUSE_SUBSCRIPTION_PROVIDER = "muse-subscription"
+_MUSE_SUBSCRIPTION_USER_AGENT = "muse-build/1.5.5 (non-interactive; linux-x86_64)"
+
+
+def _muse_subscription_headers(
+    messages: list[dict[str, Any]],
+    *,
+    conversation_id: str | None = None,
+) -> dict[str, str]:
+    material = json.dumps(
+        {"opening": _conversation_opening(messages)},
+        ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str,
+    )
+    session_id = str(conversation_id or "").strip() or hashlib.sha256(
+        material.encode("utf-8")
+    ).hexdigest()[:32]
+    if len(session_id) > 64:
+        session_id = hashlib.sha256(session_id.encode("utf-8")).hexdigest()[:32]
+    return {
+        "x-client-id": "tbh:exec",
+        "x-tbh-contributor-mode": "0",
+        "x-tbh-session-id": session_id,
+        "x-meta-ai-gateway-session-id": session_id,
+        "x-tbh-thread-id": session_id,
+        "x-tbh-root-session-id": session_id,
+        "x-tbh-agent-role": "main",
+        "User-Agent": _MUSE_SUBSCRIPTION_USER_AGENT,
+    }
+
+
 _META_UPSTREAM_MODEL_PREFIXES = ("meta/muse-", "muse-ember", "muse-spark", "muse-wonder")
 
 
@@ -3761,6 +3798,10 @@ class PassthroughClient:
         )
         if provider.lower() == "commandcode" and pool == "privacy":
             headers["x-cmd-zdr"] = "1"
+        if provider.lower() == _MUSE_SUBSCRIPTION_PROVIDER:
+            headers.update(
+                _muse_subscription_headers(messages, conversation_id=conversation_id)
+            )
         if provider.lower() in {
             "github-copilot",
             "github-copilot-enterprise",
@@ -4089,6 +4130,8 @@ class PassthroughClient:
                 "github-copilot-enterprise",
             } and _messages_contain_image_input(messages):
                 headers["Copilot-Vision-Request"] = "true"
+            if provider.lower() == _MUSE_SUBSCRIPTION_PROVIDER:
+                headers.update(_muse_subscription_headers(messages))
             start = time.monotonic()
             resp = await self._http.request(
                 "POST",

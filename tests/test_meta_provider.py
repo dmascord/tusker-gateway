@@ -97,3 +97,28 @@ def test_muse_subscription_code_pool_route_static():
             if key.startswith("TUSKER_POOL_") or key == "TUSKER_AUTO_CATALOG_PROVIDERS":
                 os.environ.pop(key, None)
         os.environ.update(env_snapshot)
+
+
+def test_muse_subscription_headers_carry_cli_attestation():
+    """Subscription requests carry the Muse Code CLI client markers."""
+    from tusker_gateway.passthrough import _muse_subscription_headers
+
+    messages = [{"role": "user", "content": "hello"}]
+    headers = _muse_subscription_headers(messages)
+    assert headers["x-client-id"] == "tbh:exec"
+    assert headers["x-tbh-contributor-mode"] == "0"
+    assert headers["x-tbh-agent-role"] == "main"
+    assert headers["User-Agent"].startswith("muse-build/")
+    session_id = headers["x-tbh-session-id"]
+    assert session_id
+    for key in (
+        "x-meta-ai-gateway-session-id",
+        "x-tbh-thread-id",
+        "x-tbh-root-session-id",
+    ):
+        assert headers[key] == session_id
+    # Stable per conversation opening.
+    assert _muse_subscription_headers(messages)["x-tbh-session-id"] == session_id
+    assert _muse_subscription_headers(
+        [{"role": "user", "content": "different"}]
+    )["x-tbh-session-id"] != session_id
